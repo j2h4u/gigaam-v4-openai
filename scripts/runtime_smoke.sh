@@ -55,9 +55,12 @@ wait_until_healthy
 
 declare response
 response=$(timeout 45s docker exec -i "$name" bash -o pipefail -s <<'SMOKE'
-    ffmpeg -v error -f lavfi -i "flite=text=Docker compose is ready:voice=slt" -ar 16000 -f wav - |
-        curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $API_KEY" \
-            -F model=gigaam-v4 -F "file=@-;filename=smoke.wav" http://127.0.0.1:8000/v1/audio/transcriptions
+    set -u
+    wav=$(mktemp --suffix=.wav) || exit
+    trap 'rm -f -- "$wav"' EXIT
+    ffmpeg -v error -y -f lavfi -i "flite=text=Docker compose is ready:voice=slt" -ar 16000 "$wav" || exit
+    curl --fail-with-body --silent --show-error --max-time 30 -H "Authorization: Bearer $API_KEY" \
+        -F model=gigaam-v4 -F "file=@$wav;filename=smoke.wav" http://127.0.0.1:8000/v1/audio/transcriptions
 SMOKE
 ) || die "Transcription smoke request failed"
 [[ "${response,,}" == *docker* ]] || die "Transcription response did not contain the expected word"
