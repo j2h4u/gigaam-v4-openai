@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import resource
 import secrets
 import time
@@ -207,19 +208,43 @@ def models() -> dict[str, object]:
     return {"object": "list", "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "local"}]}
 
 
-def record_form_metrics(metrics: dict[str, object], form: FormData, granularities: list[str | UploadFile]) -> None:
+OPTIONAL_DEFAULTS = {
+    "language": (None, "", "ru", "en"),
+    "prompt": (None, ""),
+    "temperature": (None, "", "0", "0.0"),
+    "chunking_strategy": (None, "auto"),
+}
+FORM_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\[\]-]{0,63}")
+FORM_FIELDS = {"file", "model", "response_format", "stream", "timestamp_granularities[]", "timestamp_granularities"}
+
+
+def record_form_metrics(metrics: dict[str, object], form: FormData, granularities: list[str]) -> None:
     file = form.get("file")
     model = form.get("model")
     response_format = form.get("response_format", "json")
-    prompt = form.get("prompt")
+    stream = form.get("stream")
+    ignored = [name for name, defaults in OPTIONAL_DEFAULTS.items() if form.get(name) not in defaults]
+    supplied_timecodes = form.getlist("timestamp_granularities[]") + form.getlist("timestamp_granularities")
+    if len(supplied_timecodes) != len(granularities):
+        ignored.append("timestamp_granularities")
     metrics.update(
         upload_bytes=file.size if isinstance(file, UploadFile) else None,
-        prompt_ignored=isinstance(prompt, str) and bool(prompt),
+        prompt_ignored="prompt" in ignored,
+        ignored_options=ignored,
+        form_fields=sorted(name for name in form if FORM_FIELD_NAME.fullmatch(name)),
+        unknown_option_count=len(set(form) - FORM_FIELDS - OPTIONAL_DEFAULTS.keys()),
         requested_model=model if model in {MODEL, "whisper-1"} else None,
         response_format=response_format if response_format in {"json", "text", "verbose_json"} else None,
-        timestamp_granularities=granularities if all(x in {"segment", "word"} for x in granularities) else None,
-        stream=form.get("stream") if form.get("stream") in ("true", "false", "True", "False", "0", "1") else None,
+        timestamp_granularities=granularities,
+        stream=stream if stream in ("true", "false", "True", "False", "0", "1") else None,
     )
+
+
+def requested_timecodes(form: FormData, response_format: str | UploadFile) -> list[str]:
+    if response_format != "verbose_json":
+        return []
+    values = form.getlist("timestamp_granularities[]") + form.getlist("timestamp_granularities")
+    return [value for value in values if isinstance(value, str) and value in {"segment", "word"}]
 
 
 def validate_form(
@@ -227,7 +252,6 @@ def validate_form(
     file: str | UploadFile | None,
     model: str | UploadFile | None,
     response_format: str | UploadFile,
-    granularities: list[str | UploadFile],
 ) -> str | None:
     if not isinstance(file, UploadFile):
         return "An audio file is required"
@@ -235,37 +259,9 @@ def validate_form(
         return f"Use model {MODEL}"
     if response_format not in {"json", "text", "verbose_json"}:
         return "Supported response formats: json, text, verbose_json"
-    if any(value not in {"segment", "word"} for value in granularities):
-        return "Supported timestamp granularities: segment, word"
-    if granularities and response_format != "verbose_json":
-        return "Timestamp granularities require verbose_json"
-    return validate_options(form)
-
-
-def validate_options(form: FormData) -> str | None:
-    if form.get("language") not in (None, "", "ru", "en"):
-        return "Supported languages: ru, en"
-    if isinstance(form.get("prompt"), UploadFile):
-        return "Prompt must be text"
-    if form.get("temperature") not in (None, "", "0", "0.0"):
-        return "Temperature is not supported"
     if form.get("stream") not in (None, "", "false", "False", "0"):
         return "Streaming is not supported"
-    if form.get("chunking_strategy") not in (None, "", "auto"):
-        return "Supported chunking strategy: auto"
-    supported = {
-        "chunking_strategy",
-        "file",
-        "model",
-        "response_format",
-        "timestamp_granularities[]",
-        "timestamp_granularities",
-        "language",
-        "prompt",
-        "temperature",
-        "stream",
-    }
-    return "Unsupported transcription parameter" if any(key not in supported for key in form) else None
+    return None
 
 
 @app.post(TRANSCRIPTIONS, response_model=None)
@@ -277,9 +273,9 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
             file = form.get("file")
             model = form.get("model")
             response_format = form.get("response_format", "json")
-            granularities = form.getlist("timestamp_granularities[]") + form.getlist("timestamp_granularities")
+            granularities = requested_timecodes(form, response_format)
             record_form_metrics(metrics, form, granularities)
-            validation_error = validate_form(form, file, model, response_format, granularities)
+            validation_error = validate_form(form, file, model, response_format)
             if validation_error is not None:
                 return error(request, 400, validation_error)
             file = cast(UploadFile, file)
@@ -314,7 +310,7 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
 def format_result(
     result: Result,
     response_format: str | UploadFile,
-    granularities: list[str | UploadFile],
+    granularities: list[str],
     language: str | UploadFile,
 ) -> PlainTextResponse | dict[str, object]:
     text = result["text"]
