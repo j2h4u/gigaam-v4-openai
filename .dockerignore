@@ -1,6 +1,6 @@
 *
 !Dockerfile
-!app.py
-!transcription.py
-!audio_io.py
-!gigaam_adapter.py
+!pyproject.toml
+!uv.lock
+!gigaam_service/
+!gigaam_service/*.py

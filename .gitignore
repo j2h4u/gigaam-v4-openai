@@ -1,2 +1,11 @@
 .env
 __pycache__/
+
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.clone-reports/
+dist/
+
+reports/fitness-*.tmp.json
