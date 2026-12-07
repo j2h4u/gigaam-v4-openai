@@ -1,0 +1,17 @@
+source_roots = ["."]
+
+[[modules]]
+path = "app"
+depends_on = ["audio_io", "gigaam_adapter", "transcription"]
+
+[[modules]]
+path = "transcription"
+depends_on = []
+
+[[modules]]
+path = "audio_io"
+depends_on = []
+
+[[modules]]
+path = "gigaam_adapter"
+depends_on = []

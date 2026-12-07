@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!app.py
+!transcription.py
+!audio_io.py
+!gigaam_adapter.py
