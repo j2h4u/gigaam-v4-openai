@@ -46,7 +46,7 @@ gate-dead-code:
     uv run vulture
 
 gate-clones:
-    uv run python -m scripts.check_clones
+    uv run --locked python -m scripts.check_clones
 
 gate-package-smoke:
     uv run python scripts/check_packaging_smoke.py
@@ -89,3 +89,32 @@ report-fitness:
     rm -f -- reports/fitness-pyscn.tmp.json reports/fitness-smellcheck.tmp.json
     uv run --locked pyscn analyze --select complexity,deadcode,cbo,lcom,deps,communities --min-complexity 0 --min-severity info --min-cbo 0 --json --output - gigaam_service > reports/fitness-pyscn.tmp.json
     uv run --locked --group fitness smellcheck gigaam_service --ignore SC602,SC701 --min-severity info --no-cache --fail-on error --format json > reports/fitness-smellcheck.tmp.json
+
+[group("Reports")]
+report-clones *args:
+    uv run --locked python -m scripts.clone_audit {{args}}
+
+[group("Reports")]
+report-coverage:
+    uv run pytest --cov={{sources}} --cov-report=term-missing
+
+[group("Checks on demand")]
+check-preview-complexity:
+    uv run ruff check --preview --select PLR0914,PLR0916,PLR0917 {{sources}} scripts tests
+
+[group("Checks on demand")]
+check-production-prints:
+    uv run ruff check --preview --select T20 {{sources}}
+
+[group("Checks on demand")]
+check-unit:
+    uv run pytest -q -n auto -m "not integration and not slow"
+
+[group("Operations")]
+fix:
+    uv run ruff check --preview --fix {{sources}} scripts tests
+    uv run ruff format {{sources}} scripts tests
+
+[group("Operations")]
+docker-build: gate-docker-config
+    docker compose build

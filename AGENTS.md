@@ -11,5 +11,8 @@ Keep tests offline, except the container smoke test, which downloads the
 pinned model on a cold cache. Mutation testing is outside the current gates.
 
 The HTTP adapter composes the application and its audio/recognition adapters.
-Keep dependency directions executable in `tach.toml` and the import contracts.
+Keep dependency directions and public import interfaces executable in
+`tach.toml`, alongside the named import-linter contracts. Fix clone findings
+or review a specific pair before recording an acceptance. Run extended design
+reports on demand, outside the required gates.
 See the [development commands](README.md#проверки-перед-изменениями).
