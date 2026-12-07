@@ -1,0 +1,202 @@
+[project]
+name = "gigaam-v4-openai"
+version = "0.1.0"
+requires-python = ">=3.14,<3.15"
+dependencies = ["torch==2.15.0", "torchaudio==2.11.0", "transformers==5.26.0", "fastapi==0.135.3", "uvicorn==0.42.0", "python-multipart==0.0.34", "omegaconf", "sentencepiece", "soundfile", "starlette==1.10.0", "safetensors==0.8.0"]
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["gigaam_service"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
+addopts = [
+    "--strict-config",
+    "--strict-markers",
+    "-W",
+    "error",
+]
+xfail_strict = true
+markers = [
+    "integration: tests that cross process, service, container, or network boundaries",
+    "slow: tests that are too slow for the default unit gate",
+]
+
+[tool.ruff]
+src = [".", "scripts", "tests"]
+line-length = 120
+target-version = "py314"
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = [
+    "E4",
+    "E7",
+    "E9",
+    "F",
+    "I",
+    "B",
+    "BLE",
+    "UP",
+    "C4",
+    "PIE",
+    "RET",
+    "ISC",
+    "RSE",
+    "FLY",
+    "FURB",
+    "RUF",
+    "PERF",
+    "SIM",
+    "PTH",
+    "DTZ",
+    "PGH",
+    "PLE",
+    "LOG",
+    "G",
+    "N818",
+    "ARG",
+    "S",
+    "C90",
+    "PLR09",
+    "PLR0914",
+    "PLR0916",
+    "PLR0917",
+    "PLR17",
+    "PLR2004",
+    "T20",
+]
+ignore = ["ISC001"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "DTZ",
+    "PERF401",
+    "PLR2004",
+    "T20",
+    "S101", # pytest assertions are executable test expectations.
+]
+"scripts/**" = ["T20"]
+# These QA adapters execute reviewed argv arrays without a shell.
+"scripts/check_packaging_smoke.py" = ["S603"]
+"scripts/clone_tools.py" = ["S603"]
+[tool.ruff.format]
+preview = false
+quote-style = "double"
+
+[tool.pyright]
+include = ["gigaam_service", "scripts", "tests"]
+pythonVersion = "3.14"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "standard"
+reportAny = "error"
+reportExplicitAny = "error"
+reportUnknownVariableType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownMemberType = "none"
+reportUnknownParameterType = "none"
+reportUnknownLambdaType = "none"
+reportMissingParameterType = "error"
+reportMissingTypeArgument = "none"
+reportUnannotatedClassAttribute = "none"
+reportUnusedCallResult = "none"
+reportImplicitStringConcatenation = "none"
+reportPrivateUsage = "none"
+
+[[tool.pyright.executionEnvironments]]
+root = "scripts"
+
+[[tool.pyright.executionEnvironments]]
+root = "gigaam_service"
+reportUnknownVariableType = "error"
+reportUnknownArgumentType = "error"
+reportUnknownMemberType = "error"
+reportUnknownParameterType = "error"
+reportUnknownLambdaType = "error"
+reportMissingTypeArgument = "error"
+
+[tool.vulture]
+paths = ["gigaam_service", "scripts", "tests"]
+min_confidence = 80
+ignore_decorators = [
+    "@app.callback",
+    "@app.command",
+]
+
+[tool.deptry]
+known_first_party = ["gigaam_service", "scripts"]
+# Runtime tools and packages loaded by the upstream model or container command.
+per_rule_ignores = { DEP004 = ["radon"], DEP002 = ["torchaudio", "uvicorn", "omegaconf", "sentencepiece", "soundfile"] }
+
+[tool.coverage.run]
+source = ["gigaam_service"]
+branch = true
+sigterm = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.importlinter]
+root_package = "gigaam_service"
+
+[[tool.importlinter.contracts]]
+name = "Internals do not depend on HTTP application"
+type = "forbidden"
+source_modules = ["gigaam_service.audio_io", "gigaam_service.gigaam_adapter", "gigaam_service.transcription"]
+forbidden_modules = ["gigaam_service.app"]
+
+[[tool.importlinter.contracts]]
+name = "Transcription is independent of adapters and HTTP"
+type = "forbidden"
+source_modules = ["gigaam_service.transcription"]
+forbidden_modules = ["gigaam_service.audio_io", "gigaam_service.gigaam_adapter", "gigaam_service.app"]
+
+[tool.template_service.suppressions]
+paths = ["gigaam_service", "scripts", "tests", "pyproject.toml", "Justfile", ".github/workflows"]
+
+[tool.template_service.suppressions.baseline]
+noqa = 0
+type_ignore = 0
+pyright = 0
+pylint = 0
+ruff = 0
+
+[dependency-groups]
+dev = [
+    "actionlint-py>=1.7.12.24",
+    "basedpyright>=1.39.10",
+    "deptry>=0.25.1",
+    "import-linter>=2.13",
+    "httpx>=0.28",
+    "jscpd==5.4.3",
+    "pip-audit>=2.10.1",
+    "pyscn==1.33.2",
+    "pytest>=9.1.1",
+    "pytest-cov>=7",
+    "pytest-xdist>=3.8.0",
+    "radon>=6.0.1",
+    "ruff>=0.16.3",
+    "tach>=0.35.0",
+    "vulture>=2.16",
+]
+
+
+fitness = ["smellcheck==0.4.0"]
