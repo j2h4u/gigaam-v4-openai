@@ -123,7 +123,9 @@ def measure_stage(metrics: dict[str, object], name: str) -> Iterator[None]:
         stage["count"] = stage.get("count", 0) + 1
 
 
-def error(status: int, message: str) -> JSONResponse:
+def error(request: Request, status: int, message: str) -> JSONResponse:
+    metrics = cast(dict[str, object], request.state.metrics)
+    metrics["error_reason"] = message
     return JSONResponse(
         {"error": {"message": message, "type": "invalid_request_error"}},
         status_code=status,
@@ -136,11 +138,12 @@ async def authorize_request(
     if path.startswith("/v1/") and not secrets.compare_digest(
         request.headers.get("authorization", "").encode(), f"Bearer {API_KEY}".encode()
     ):
-        response = error(401, "Invalid API key")
+        response = error(request, 401, "Invalid API key")
     elif request.method == "POST" and path == TRANSCRIPTIONS:
         size = request.headers.get("content-length")
         if size is not None and (not size.isdecimal() or int(size) > MAX_BYTES):
             response = error(
+                request,
                 413 if size.isdecimal() else 400,
                 "Upload exceeds 12 GiB" if size.isdecimal() else "Invalid Content-Length",
             )
@@ -208,8 +211,10 @@ def record_form_metrics(metrics: dict[str, object], form: FormData, granularitie
     file = form.get("file")
     model = form.get("model")
     response_format = form.get("response_format", "json")
+    prompt = form.get("prompt")
     metrics.update(
         upload_bytes=file.size if isinstance(file, UploadFile) else None,
+        prompt_ignored=isinstance(prompt, str) and bool(prompt),
         requested_model=model if model in {MODEL, "whisper-1"} else None,
         response_format=response_format if response_format in {"json", "text", "verbose_json"} else None,
         timestamp_granularities=granularities if all(x in {"segment", "word"} for x in granularities) else None,
@@ -223,31 +228,31 @@ def validate_form(
     model: str | UploadFile | None,
     response_format: str | UploadFile,
     granularities: list[str | UploadFile],
-) -> JSONResponse | None:
+) -> str | None:
     if not isinstance(file, UploadFile):
-        return error(400, "An audio file is required")
+        return "An audio file is required"
     if model not in {MODEL, "whisper-1"}:
-        return error(400, f"Use model {MODEL}")
+        return f"Use model {MODEL}"
     if response_format not in {"json", "text", "verbose_json"}:
-        return error(400, "Supported response formats: json, text, verbose_json")
+        return "Supported response formats: json, text, verbose_json"
     if any(value not in {"segment", "word"} for value in granularities):
-        return error(400, "Supported timestamp granularities: segment, word")
+        return "Supported timestamp granularities: segment, word"
     if granularities and response_format != "verbose_json":
-        return error(400, "Timestamp granularities require verbose_json")
+        return "Timestamp granularities require verbose_json"
     return validate_options(form)
 
 
-def validate_options(form: FormData) -> JSONResponse | None:
+def validate_options(form: FormData) -> str | None:
     if form.get("language") not in (None, "", "ru", "en"):
-        return error(400, "Supported languages: ru, en")
-    if form.get("prompt") not in (None, ""):
-        return error(400, "Prompt is not supported")
+        return "Supported languages: ru, en"
+    if isinstance(form.get("prompt"), UploadFile):
+        return "Prompt must be text"
     if form.get("temperature") not in (None, "", "0", "0.0"):
-        return error(400, "Temperature is not supported")
+        return "Temperature is not supported"
     if form.get("stream") not in (None, "", "false", "False", "0"):
-        return error(400, "Streaming is not supported")
+        return "Streaming is not supported"
     if form.get("chunking_strategy") not in (None, "", "auto"):
-        return error(400, "Supported chunking strategy: auto")
+        return "Supported chunking strategy: auto"
     supported = {
         "chunking_strategy",
         "file",
@@ -260,7 +265,7 @@ def validate_options(form: FormData) -> JSONResponse | None:
         "temperature",
         "stream",
     }
-    return error(400, "Unsupported transcription parameter") if any(key not in supported for key in form) else None
+    return "Unsupported transcription parameter" if any(key not in supported for key in form) else None
 
 
 @app.post(TRANSCRIPTIONS, response_model=None)
@@ -276,7 +281,7 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
             record_form_metrics(metrics, form, granularities)
             validation_error = validate_form(form, file, model, response_format, granularities)
             if validation_error is not None:
-                return validation_error
+                return error(request, 400, validation_error)
             file = cast(UploadFile, file)
             language = form.get("language") or "unknown"
             metrics["before_handler_seconds"] = round(time.perf_counter() - cast(float, request.state.started), 6)
@@ -294,14 +299,14 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
                 ),
             )
     except MultiPartException, KeyError:
-        return error(400, "Invalid multipart form")
+        return error(request, 400, "Invalid multipart form")
     except UploadTooLargeError:
-        return error(413, "Upload exceeds 12 GiB")
+        return error(request, 413, "Upload exceeds 12 GiB")
     except UploadStorageError, AudioStorageError:
-        return error(507, "Insufficient upload storage")
+        return error(request, 507, "Insufficient upload storage")
     except (AudioDecodeError, AudioDurationError) as exc:
         message = "Unable to decode audio" if isinstance(exc, AudioDecodeError) else "Audio must contain up to 10 hours"
-        return error(400, message)
+        return error(request, 400, message)
 
     return format_result(result, response_format, granularities, language)
 
