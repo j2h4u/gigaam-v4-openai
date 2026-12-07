@@ -208,7 +208,7 @@ def models() -> dict[str, object]:
     return {"object": "list", "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "local"}]}
 
 
-OPTIONAL_DEFAULTS = {
+OPTIONAL_DEFAULTS: dict[str, tuple[str | None, ...]] = {
     "language": (None, "", "ru", "en"),
     "prompt": (None, ""),
     "temperature": (None, "", "0", "0.0"),
