@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import resource
 import secrets
 import time
@@ -123,7 +124,9 @@ def measure_stage(metrics: dict[str, object], name: str) -> Iterator[None]:
         stage["count"] = stage.get("count", 0) + 1
 
 
-def error(status: int, message: str) -> JSONResponse:
+def error(request: Request, status: int, message: str) -> JSONResponse:
+    metrics = cast(dict[str, object], request.state.metrics)
+    metrics["error_reason"] = message
     return JSONResponse(
         {"error": {"message": message, "type": "invalid_request_error"}},
         status_code=status,
@@ -136,11 +139,12 @@ async def authorize_request(
     if path.startswith("/v1/") and not secrets.compare_digest(
         request.headers.get("authorization", "").encode(), f"Bearer {API_KEY}".encode()
     ):
-        response = error(401, "Invalid API key")
+        response = error(request, 401, "Invalid API key")
     elif request.method == "POST" and path == TRANSCRIPTIONS:
         size = request.headers.get("content-length")
         if size is not None and (not size.isdecimal() or int(size) > MAX_BYTES):
             response = error(
+                request,
                 413 if size.isdecimal() else 400,
                 "Upload exceeds 12 GiB" if size.isdecimal() else "Invalid Content-Length",
             )
@@ -204,17 +208,43 @@ def models() -> dict[str, object]:
     return {"object": "list", "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "local"}]}
 
 
-def record_form_metrics(metrics: dict[str, object], form: FormData, granularities: list[str | UploadFile]) -> None:
+OPTIONAL_DEFAULTS: dict[str, tuple[str | None, ...]] = {
+    "language": (None, "", "ru", "en"),
+    "prompt": (None, ""),
+    "temperature": (None, "", "0", "0.0"),
+    "chunking_strategy": (None, "auto"),
+}
+FORM_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\[\]-]{0,63}")
+FORM_FIELDS = {"file", "model", "response_format", "stream", "timestamp_granularities[]", "timestamp_granularities"}
+
+
+def record_form_metrics(metrics: dict[str, object], form: FormData, granularities: list[str]) -> None:
     file = form.get("file")
     model = form.get("model")
     response_format = form.get("response_format", "json")
+    stream = form.get("stream")
+    ignored = [name for name, defaults in OPTIONAL_DEFAULTS.items() if form.get(name) not in defaults]
+    supplied_timecodes = form.getlist("timestamp_granularities[]") + form.getlist("timestamp_granularities")
+    if len(supplied_timecodes) != len(granularities):
+        ignored.append("timestamp_granularities")
     metrics.update(
         upload_bytes=file.size if isinstance(file, UploadFile) else None,
+        prompt_ignored="prompt" in ignored,
+        ignored_options=ignored,
+        form_fields=sorted(name for name in form if FORM_FIELD_NAME.fullmatch(name)),
+        unknown_option_count=len(set(form) - FORM_FIELDS - OPTIONAL_DEFAULTS.keys()),
         requested_model=model if model in {MODEL, "whisper-1"} else None,
         response_format=response_format if response_format in {"json", "text", "verbose_json"} else None,
-        timestamp_granularities=granularities if all(x in {"segment", "word"} for x in granularities) else None,
-        stream=form.get("stream") if form.get("stream") in ("true", "false", "True", "False", "0", "1") else None,
+        timestamp_granularities=granularities,
+        stream=stream if stream in ("true", "false", "True", "False", "0", "1") else None,
     )
+
+
+def requested_timecodes(form: FormData, response_format: str | UploadFile) -> list[str]:
+    if response_format != "verbose_json":
+        return []
+    values = form.getlist("timestamp_granularities[]") + form.getlist("timestamp_granularities")
+    return [value for value in values if isinstance(value, str) and value in {"segment", "word"}]
 
 
 def validate_form(
@@ -222,45 +252,16 @@ def validate_form(
     file: str | UploadFile | None,
     model: str | UploadFile | None,
     response_format: str | UploadFile,
-    granularities: list[str | UploadFile],
-) -> JSONResponse | None:
+) -> str | None:
     if not isinstance(file, UploadFile):
-        return error(400, "An audio file is required")
+        return "An audio file is required"
     if model not in {MODEL, "whisper-1"}:
-        return error(400, f"Use model {MODEL}")
+        return f"Use model {MODEL}"
     if response_format not in {"json", "text", "verbose_json"}:
-        return error(400, "Supported response formats: json, text, verbose_json")
-    if any(value not in {"segment", "word"} for value in granularities):
-        return error(400, "Supported timestamp granularities: segment, word")
-    if granularities and response_format != "verbose_json":
-        return error(400, "Timestamp granularities require verbose_json")
-    return validate_options(form)
-
-
-def validate_options(form: FormData) -> JSONResponse | None:
-    if form.get("language") not in (None, "", "ru", "en"):
-        return error(400, "Supported languages: ru, en")
-    if form.get("prompt") not in (None, ""):
-        return error(400, "Prompt is not supported")
-    if form.get("temperature") not in (None, "", "0", "0.0"):
-        return error(400, "Temperature is not supported")
+        return "Supported response formats: json, text, verbose_json"
     if form.get("stream") not in (None, "", "false", "False", "0"):
-        return error(400, "Streaming is not supported")
-    if form.get("chunking_strategy") not in (None, "", "auto"):
-        return error(400, "Supported chunking strategy: auto")
-    supported = {
-        "chunking_strategy",
-        "file",
-        "model",
-        "response_format",
-        "timestamp_granularities[]",
-        "timestamp_granularities",
-        "language",
-        "prompt",
-        "temperature",
-        "stream",
-    }
-    return error(400, "Unsupported transcription parameter") if any(key not in supported for key in form) else None
+        return "Streaming is not supported"
+    return None
 
 
 @app.post(TRANSCRIPTIONS, response_model=None)
@@ -272,11 +273,11 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
             file = form.get("file")
             model = form.get("model")
             response_format = form.get("response_format", "json")
-            granularities = form.getlist("timestamp_granularities[]") + form.getlist("timestamp_granularities")
+            granularities = requested_timecodes(form, response_format)
             record_form_metrics(metrics, form, granularities)
-            validation_error = validate_form(form, file, model, response_format, granularities)
+            validation_error = validate_form(form, file, model, response_format)
             if validation_error is not None:
-                return validation_error
+                return error(request, 400, validation_error)
             file = cast(UploadFile, file)
             language = form.get("language") or "unknown"
             metrics["before_handler_seconds"] = round(time.perf_counter() - cast(float, request.state.started), 6)
@@ -294,14 +295,14 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
                 ),
             )
     except MultiPartException, KeyError:
-        return error(400, "Invalid multipart form")
+        return error(request, 400, "Invalid multipart form")
     except UploadTooLargeError:
-        return error(413, "Upload exceeds 12 GiB")
+        return error(request, 413, "Upload exceeds 12 GiB")
     except UploadStorageError, AudioStorageError:
-        return error(507, "Insufficient upload storage")
+        return error(request, 507, "Insufficient upload storage")
     except (AudioDecodeError, AudioDurationError) as exc:
         message = "Unable to decode audio" if isinstance(exc, AudioDecodeError) else "Audio must contain up to 10 hours"
-        return error(400, message)
+        return error(request, 400, message)
 
     return format_result(result, response_format, granularities, language)
 
@@ -309,7 +310,7 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
 def format_result(
     result: Result,
     response_format: str | UploadFile,
-    granularities: list[str | UploadFile],
+    granularities: list[str],
     language: str | UploadFile,
 ) -> PlainTextResponse | dict[str, object]:
     text = result["text"]
