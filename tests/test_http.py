@@ -1,3 +1,5 @@
+import json
+import logging
 import types
 from functools import partial
 from typing import cast
@@ -45,13 +47,7 @@ def test_auth_and_public_health(service: tuple[types.ModuleType, Client]) -> Non
     [
         ("model", "other"),
         ("response_format", "srt"),
-        ("language", "fr"),
-        ("prompt", "hello"),
-        ("temperature", "1"),
         ("stream", "true"),
-        ("chunking_strategy", "manual"),
-        ("extra", "value"),
-        ("timestamp_granularities[]", "character"),
     ],
 )
 def test_reject_unsupported_parameters(service: tuple[types.ModuleType, Client], field: str, value: str) -> None:
@@ -60,10 +56,59 @@ def test_reject_unsupported_parameters(service: tuple[types.ModuleType, Client],
     assert post(client, data).status_code == 400
 
 
+def test_optional_form_variations_are_ignored_and_logged(
+    service: tuple[types.ModuleType, Client], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client = service
+    monkeypatch.setattr(app, "transcribe_audio", lambda *_args: RESULT)
+    monkeypatch.setattr(logging.getLogger("gigaam.requests"), "propagate", True)
+
+    response = post(
+        client,
+        {
+            "model": "gigaam-v4",
+            "language": "private-context",
+            "temperature": "0.5",
+            "chunking_strategy": "manual",
+            "client_hint": "private-context",
+            "private name": "hidden",
+            "timestamp_granularities[]": "word",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"text": "hello world"}
+    assert "private-" not in caplog.text
+    request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
+    assert request["request_id"] == response.headers["X-Request-ID"]
+    assert request["ignored_options"] == ["language", "temperature", "chunking_strategy", "timestamp_granularities"]
+    assert request["unknown_option_count"] == 2
+    assert request["form_fields"] == [
+        "chunking_strategy",
+        "client_hint",
+        "file",
+        "language",
+        "model",
+        "temperature",
+        "timestamp_granularities[]",
+    ]
+
+    response = post(
+        client,
+        {
+            "model": "gigaam-v4",
+            "response_format": "verbose_json",
+            "timestamp_granularities[]": "character",
+            "timestamp_granularities": "word",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["words"] == RESULT["segments"][0]["words"]
+
+
 def test_reject_bad_request_and_length(service: tuple[types.ModuleType, Client]) -> None:
     _, client = service
     assert client.post(PATH, headers=AUTH, data={"model": "gigaam-v4"}).status_code == 400
-    assert post(client, {"model": "gigaam-v4", "timestamp_granularities[]": "word"}).status_code == 400
     assert client.post(PATH, headers={**AUTH, "Content-Length": "bad"}).status_code == 400
     assert client.post(PATH, headers={**AUTH, "Content-Length": str(12 * 1024**3 + 1)}).status_code == 413
 
@@ -79,7 +124,7 @@ def test_response_formats_and_timestamps(
         return RESULT
 
     monkeypatch.setattr(app, "transcribe_audio", recognize)
-    assert post(client).json() == {"text": "hello world"}
+    assert post(client, {"model": "gigaam-v4", "prompt": "client context"}).json() == {"text": "hello world"}
     assert post(client, {"model": "whisper-1", "response_format": "text"}).text == "hello world"
     response = cast(
         dict[str, object],
