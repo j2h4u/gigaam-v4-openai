@@ -37,7 +37,7 @@ def post(client: Client, data: dict[str, str] | None = None, headers: dict[str, 
 
 def test_auth_and_public_health(service: tuple[types.ModuleType, Client]) -> None:
     app, client = service
-    assert inspect.iscoroutinefunction(app.health)
+    assert inspect.iscoroutinefunction(cast(object, vars(app)["health"]))
     assert client.get("/health").json() == {"status": "ok"}
     assert client.get("/v1/models").status_code == 401
     assert client.get("/v1/models", headers=AUTH).json()["data"][0]["id"] == "gigaam-v4"
