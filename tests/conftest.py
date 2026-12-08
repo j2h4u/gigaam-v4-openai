@@ -5,6 +5,7 @@ import logging.handlers
 import sys
 import types
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -59,7 +60,7 @@ def service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[tuple[t
     sys.modules.pop("gigaam_service.app", None)
     from gigaam_service import audio_io
 
-    monkeypatch.setattr(audio_io, "SPOOL_DIR", str(tmp_path))
+    monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, spool_directory=str(tmp_path)))
     app = importlib.import_module("gigaam_service.app")
 
     yield app, Client(cast(FastAPI, app.app))

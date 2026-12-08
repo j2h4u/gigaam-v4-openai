@@ -34,7 +34,7 @@ def main() -> int:
             [
                 str(venv_python),
                 "-c",
-                "import importlib.util; assert all(importlib.util.find_spec(m) for m in ('gigaam_service.app', 'gigaam_service.audio_io', 'gigaam_service.gigaam_adapter', 'gigaam_service.transcription'))",
+                "import importlib.util; assert all(importlib.util.find_spec(m) for m in ('gigaam_service.app', 'gigaam_service.audio_io', 'gigaam_service.config', 'gigaam_service.gigaam_adapter', 'gigaam_service.transcription'))",
             ],
             cwd=smoke_dir,
             env=smoke_env,

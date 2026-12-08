@@ -16,12 +16,9 @@ from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import Request
 
-MAX_BODY_BYTES = 12 * 1024**3
-SPOOL_MEMORY_BYTES = 20 * 1024**2
-SPOOL_DIR = "/spool"
-SAMPLE_RATE = 16_000
-FORMATS = "wav,flac,mp3,mov,mp4,m4a,ogg,matroska,webm,mpeg,mpegts,aac,amr,ac3,ape,wv,aiff"
-_memory_slots = threading.BoundedSemaphore(4)
+from gigaam_service.config import AUDIO
+
+_memory_slots = threading.BoundedSemaphore(AUDIO.memory_slots)
 
 
 class ProbeStream(TypedDict, total=False):
@@ -58,7 +55,7 @@ class UploadParser(MultiPartParser):
             previous = self._current_part.file.file
             with ExitStack() as stack:
                 replacement = stack.enter_context(
-                    tempfile.SpooledTemporaryFile(max_size=self.spool_max_size, dir=SPOOL_DIR)
+                    tempfile.SpooledTemporaryFile(max_size=self.spool_max_size, dir=AUDIO.spool_directory)
                 )
                 self._current_part.file.file = cast(BinaryIO, replacement)
                 self._files_to_close_on_error[-1] = replacement
@@ -80,17 +77,23 @@ async def upload_form(request: Request) -> AsyncIterator[FormData]:
         nonlocal total, next_check
         async for chunk in request.stream():
             total += len(chunk)
-            if total > MAX_BODY_BYTES:
+            if total > AUDIO.max_body_bytes:
                 raise UploadTooLargeError
             if total >= next_check:
                 # Leave space for the current write and filesystem metadata.
-                if shutil.disk_usage(SPOOL_DIR).free < len(chunk) + 64 * 1024**2:
+                if shutil.disk_usage(AUDIO.spool_directory).free < len(chunk) + AUDIO.upload_disk_reserve_bytes:
                     raise UploadStorageError
-                next_check = total + 64 * 1024**2
+                next_check = total + AUDIO.upload_disk_reserve_bytes
             yield chunk
 
-    parser = UploadParser(request.headers, stream(), max_files=1, max_fields=16, max_part_size=64 * 1024)
-    parser.spool_max_size = SPOOL_MEMORY_BYTES if reserved else 1
+    parser = UploadParser(
+        request.headers,
+        stream(),
+        max_files=AUDIO.multipart_max_files,
+        max_fields=AUDIO.multipart_max_fields,
+        max_part_size=AUDIO.multipart_max_field_bytes,
+    )
+    parser.spool_max_size = AUDIO.memory_spool_bytes if reserved else 1
     try:
         try:
             form = await parser.parse()
@@ -120,7 +123,7 @@ def prepare_fd(file: BinaryIO) -> tuple[int, int | None, bool]:
         if not getattr(file, "_rolled", True) and _memory_slots.acquire(blocking=False):
             memory_reserved = True
             memory_fd = os.memfd_create("gigaam-upload", os.MFD_CLOEXEC)
-            while chunk := file.read(1024 * 1024):
+            while chunk := file.read(AUDIO.copy_chunk_bytes):
                 view = memoryview(chunk)
                 while view:
                     view = view[os.write(memory_fd, view) :]
@@ -143,13 +146,13 @@ async def probe_audio(fd: int, metrics: dict[str, object]) -> None:
     process = None
     try:
         process = await asyncio.create_subprocess_exec(
-            "/usr/bin/ffprobe",
+            AUDIO.ffprobe_path,
             "-v",
             "error",
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
-            FORMATS,
+            AUDIO.formats,
             "-select_streams",
             "a:0",
             "-show_entries",
@@ -161,7 +164,7 @@ async def probe_audio(fd: int, metrics: dict[str, object]) -> None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=AUDIO.probe_timeout_seconds)
         if process.returncode:
             raise ValueError("ffprobe failed")
         info = cast(ProbeResult, json.loads(output))
@@ -188,27 +191,30 @@ def read_ffmpeg(runner: asyncio.Runner, process: asyncio.subprocess.Process) -> 
     pending = b""
     while True:
         try:
-            chunk = runner.run(asyncio.wait_for(stdout.read(64 * 1024), timeout=120))
+            chunk = runner.run(
+                asyncio.wait_for(stdout.read(AUDIO.decoder_chunk_bytes), timeout=AUDIO.decoder_read_timeout_seconds)
+            )
         except TimeoutError as exc:
             raise AudioDecodeError("Audio decoder timed out") from exc
         if not chunk:
-            if runner.run(asyncio.wait_for(process.wait(), timeout=5)) or pending:
+            if runner.run(asyncio.wait_for(process.wait(), timeout=AUDIO.decoder_exit_timeout_seconds)) or pending:
                 raise AudioDecodeError
             break
         chunk = pending + chunk
-        pending = chunk[-1:] if len(chunk) % 2 else b""
+        remainder = len(chunk) % AUDIO.pcm_sample_bytes
+        pending = chunk[-remainder:] if remainder else b""
         if pending:
-            chunk = chunk[:-1]
+            chunk = chunk[:-remainder]
         if chunk:
             yield chunk
 
 
 def read_wav(wav: wave.Wave_read) -> Iterator[bytes]:
     try:
-        remaining = wav.getnframes() * 2
+        remaining = wav.getnframes() * AUDIO.pcm_sample_bytes
         while remaining:
-            chunk = wav.readframes(min(SAMPLE_RATE * 30, remaining // 2))
-            if not chunk or len(chunk) % 2:
+            chunk = wav.readframes(min(AUDIO.sample_rate * AUDIO.wav_read_seconds, remaining // AUDIO.pcm_sample_bytes))
+            if not chunk or len(chunk) % AUDIO.pcm_sample_bytes:
                 raise AudioDecodeError("Truncated WAV audio")
             remaining -= len(chunk)
             yield chunk
@@ -240,8 +246,8 @@ def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[Itera
                 input_channels=wav.getnchannels(),
             )
             direct = (wav.getsampwidth(), wav.getframerate(), wav.getnchannels(), wav.getcomptype()) == (
-                2,
-                SAMPLE_RATE,
+                AUDIO.pcm_sample_bytes,
+                AUDIO.sample_rate,
                 1,
                 "NONE",
             )
@@ -265,14 +271,14 @@ def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[Itera
             try:
                 process = runner.run(
                     asyncio.create_subprocess_exec(
-                        "/usr/bin/ffmpeg",
+                        AUDIO.ffmpeg_path,
                         "-nostdin",
                         "-v",
                         "error",
                         "-protocol_whitelist",
                         "file",
                         "-format_whitelist",
-                        FORMATS,
+                        AUDIO.formats,
                         "-i",
                         "/proc/self/fd/0",
                         "-map",
@@ -280,7 +286,7 @@ def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[Itera
                         "-ac",
                         "1",
                         "-ar",
-                        str(SAMPLE_RATE),
+                        str(AUDIO.sample_rate),
                         "-f",
                         "s16le",
                         "-",

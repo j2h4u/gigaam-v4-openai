@@ -5,7 +5,11 @@ layers_explicit_depends_on = true
 forbid_circular_dependencies = true
 ignore_type_checking_imports = false
 
-layers = ["delivery", "adapters", "application"]
+layers = ["delivery", "adapters", "application", "configuration"]
+
+[[interfaces]]
+from = ["gigaam_service.config"]
+expose = ["AUDIO", "MODEL", "RUNTIME", "SCHEDULING"]
 
 [[interfaces]]
 from = ["gigaam_service.audio_io"]
@@ -13,7 +17,7 @@ expose = ["AudioDecodeError", "UploadStorageError", "UploadTooLargeError", "deco
 
 [[interfaces]]
 from = ["gigaam_service.gigaam_adapter"]
-expose = ["REVISION", "InferenceGate", "load_engine", "transcribe"]
+expose = ["BackgroundBusyError", "InferenceGate", "load_engine", "transcribe"]
 
 [[interfaces]]
 from = ["gigaam_service.transcription"]
@@ -26,19 +30,24 @@ unused_ignore_directives = "error"
 [[modules]]
 path = "gigaam_service.app"
 layer = "delivery"
-depends_on = ["gigaam_service.audio_io", "gigaam_service.gigaam_adapter", "gigaam_service.transcription"]
+depends_on = ["gigaam_service.audio_io", "gigaam_service.config", "gigaam_service.gigaam_adapter", "gigaam_service.transcription"]
 
 [[modules]]
 path = "gigaam_service.transcription"
 layer = "application"
-depends_on = []
+depends_on = ["gigaam_service.config"]
 
 [[modules]]
 path = "gigaam_service.audio_io"
 layer = "adapters"
-depends_on = []
+depends_on = ["gigaam_service.config"]
 
 [[modules]]
 path = "gigaam_service.gigaam_adapter"
 layer = "adapters"
-depends_on = ["gigaam_service.transcription"]
+depends_on = ["gigaam_service.config", "gigaam_service.transcription"]
+
+[[modules]]
+path = "gigaam_service.config"
+layer = "configuration"
+depends_on = []

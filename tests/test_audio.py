@@ -3,6 +3,7 @@ import tempfile
 import wave
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -34,7 +35,7 @@ def test_direct_pcm_and_truncated_wav() -> None:
 
 
 def test_pcm_spooling_and_duration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(transcription, "MAX_SAMPLES", 4)
+    monkeypatch.setattr(transcription, "AUDIO", replace(transcription.AUDIO, sample_rate=4, max_duration_seconds=1))
     original = tempfile.SpooledTemporaryFile
     monkeypatch.setattr(
         transcription.tempfile, "SpooledTemporaryFile", lambda **_kwargs: original(max_size=1, dir=str(tmp_path))
