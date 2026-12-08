@@ -1,12 +1,19 @@
+import asyncio
 import inspect
+import io
 import json
 import logging
+import threading
 import types
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import cast
 
 import httpx
 import pytest
+from fastapi import Request
+from starlette.datastructures import FormData, UploadFile
 
 from conftest import Client
 from gigaam_service.transcription import PCM, Result, Segment
@@ -168,6 +175,138 @@ def test_transcription_errors(
 
     monkeypatch.setattr(app, "transcribe_audio", fail)
     assert post(client).status_code == status
+
+
+def test_background_busy_returns_retry(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gigaam_service.gigaam_adapter import BackgroundBusyError
+
+    app, client = service
+
+    def fail(*_args: object) -> None:
+        raise BackgroundBusyError
+
+    monkeypatch.setattr(app, "transcribe_audio", fail)
+    response = post(client)
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "60"
+    assert "retry" in response.json()["error"]["message"]
+
+
+def test_estimated_long_request_is_refused_before_upload(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gigaam_service.config import SCHEDULING
+    from gigaam_service.gigaam_adapter import InferenceGate
+
+    app, client = service
+    gate = InferenceGate()
+    monkeypatch.setattr(app, "inference_gate", gate)
+
+    def fail(*_args: object) -> None:
+        pytest.fail("upload was parsed")
+
+    monkeypatch.setattr(app, "upload_form", fail)
+    with gate.job(required=True):
+        response = post(client, headers={**AUTH, "Content-Length": str(SCHEDULING.call_body_bytes + 1)})
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == str(SCHEDULING.retry_after_seconds)
+
+
+@pytest.mark.parametrize(("extra", "reserved"), [(0, False), (1, True)])
+def test_estimated_length_reservation(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch, extra: int, reserved: bool
+) -> None:
+    from gigaam_service.config import SCHEDULING
+    from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate
+
+    app, client = service
+    gate = InferenceGate()
+    monkeypatch.setattr(app, "inference_gate", gate)
+
+    async def handle(_request: object, *, background_reserved: bool) -> dict[str, bool]:
+        assert background_reserved is reserved
+        if reserved:
+            with pytest.raises(BackgroundBusyError), gate.job(required=True):
+                pass
+        return {"reserved": background_reserved}
+
+    monkeypatch.setattr(app, "transcribe_request", handle)
+    response = post(client, headers={**AUTH, "Content-Length": str(SCHEDULING.call_body_bytes + extra)})
+    assert response.json() == {"reserved": reserved}
+    with gate.job(required=True):
+        pass
+
+
+def test_estimated_length_releases_reservation_on_error(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gigaam_service.config import SCHEDULING
+    from gigaam_service.gigaam_adapter import InferenceGate
+
+    app, client = service
+    gate = InferenceGate()
+    monkeypatch.setattr(app, "inference_gate", gate)
+
+    async def fail(_request: object, *, background_reserved: bool) -> dict[str, bool]:
+        assert background_reserved
+        raise RuntimeError("failed")
+
+    monkeypatch.setattr(app, "transcribe_request", fail)
+    with pytest.raises(RuntimeError, match="failed"):
+        post(client, headers={**AUTH, "Content-Length": str(SCHEDULING.call_body_bytes + 1)})
+    with gate.job(required=True):
+        pass
+
+
+def test_cancellation_keeps_reservation_until_worker_finishes(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gigaam_service.config import SCHEDULING
+    from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate
+
+    app, _ = service
+    gate = InferenceGate()
+    monkeypatch.setattr(app, "inference_gate", gate)
+    started, release = threading.Event(), threading.Event()
+
+    def work(*_args: object) -> Result:
+        started.set()
+        assert release.wait(timeout=5)
+        return RESULT
+
+    monkeypatch.setattr(app, "transcribe_audio", work)
+
+    @asynccontextmanager
+    async def upload(_request: Request) -> AsyncIterator[FormData]:
+        yield FormData({"model": "gigaam-v4", "file": UploadFile(file=io.BytesIO(b"audio"))})
+
+    monkeypatch.setattr(app, "upload_form", upload)
+
+    async def check() -> None:
+        request = Request(
+            {"type": "http", "headers": [(b"content-length", str(SCHEDULING.call_body_bytes + 1).encode())]}
+        )
+        request.state.metrics = {}
+        request.state.started = 0.0
+        handler = cast(Callable[[Request], Awaitable[object]], vars(app)["transcribe"])
+        task = asyncio.ensure_future(handler(request))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.1)
+            assert not done
+            with pytest.raises(BackgroundBusyError), gate.job(required=True):
+                pass
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with gate.job(required=True):
+            pass
+
+    asyncio.run(check())
 
 
 @pytest.mark.integration

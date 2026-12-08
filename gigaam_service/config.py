@@ -1,0 +1,69 @@
+"""Shared runtime policy for the HTTP service and its audio adapters."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class AudioConfig:
+    sample_rate: int = 16_000
+    pcm_sample_bytes: int = 2
+    max_body_bytes: int = 12 * 1024**3
+    max_duration_seconds: int = 10 * 60 * 60
+    memory_spool_bytes: int = 20 * 1024**2
+    disk_pcm_spool_bytes: int = 1_000_000
+    memory_slots: int = 4
+    spool_directory: str = "/spool"
+    upload_disk_reserve_bytes: int = 64 * 1024**2
+    multipart_max_files: int = 1
+    multipart_max_fields: int = 16
+    multipart_max_field_bytes: int = 64 * 1024
+    copy_chunk_bytes: int = 1024**2
+    decoder_chunk_bytes: int = 64 * 1024
+    wav_read_seconds: int = 30
+    probe_timeout_seconds: int = 10
+    decoder_read_timeout_seconds: int = 120
+    decoder_exit_timeout_seconds: int = 5
+    ffmpeg_path: str = "/usr/bin/ffmpeg"
+    ffprobe_path: str = "/usr/bin/ffprobe"
+    formats: str = "wav,flac,mp3,mov,mp4,m4a,ogg,matroska,webm,mpeg,mpegts,aac,amr,ac3,ape,wv,aiff"
+
+    @property
+    def pcm_bytes_per_second(self) -> int:
+        return self.sample_rate * self.pcm_sample_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class SchedulingConfig:
+    call_seconds: int = 10 * 60
+    retry_after_seconds: int = 60
+    direct_seconds: int = 30
+    segment_seconds: int = 60
+    window_seconds: int = 120
+    window_edge_seconds: int = 3
+    merge_gap_seconds: float = 2.0
+    vad_batch_size: int = 1
+
+    @property
+    def call_body_bytes(self) -> int:
+        return self.call_seconds * AUDIO.pcm_bytes_per_second
+
+
+@dataclass(frozen=True, slots=True)
+class ModelConfig:
+    name: str = "gigaam-v4"
+    repository: str = "ai-sage/GigaAM-v4"
+    revision: str = "9fe3ebf50c9e0cce5eed60d546938632238b6a96"
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeConfig:
+    torch_threads: int = 4
+    request_log_path: str = "/state/requests.jsonl"
+    request_log_max_bytes: int = 20 * 1024**2
+    request_log_backups: int = 4
+
+
+AUDIO = AudioConfig()
+SCHEDULING = SchedulingConfig()
+MODEL = ModelConfig()
+RUNTIME = RuntimeConfig()

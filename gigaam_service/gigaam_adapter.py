@@ -9,7 +9,7 @@ import wave
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from threading import Condition
+from threading import Condition, Lock
 from typing import Protocol, TypedDict, Unpack, cast, runtime_checkable
 
 import safetensors.torch as safetensors_torch
@@ -18,10 +18,8 @@ import transformers.dynamic_module_utils as dynamic_module_utils
 import transformers.utils.hub as transformers_hub
 from transformers import AutoConfig
 
+from gigaam_service.config import AUDIO, MODEL, SCHEDULING
 from gigaam_service.transcription import PCM, Segment, Stage
-
-REPOSITORY = "ai-sage/GigaAM-v4"
-REVISION = "9fe3ebf50c9e0cce5eed60d546938632238b6a96"
 
 
 class SafeTensorModule(Protocol):
@@ -53,7 +51,7 @@ class LoadedModel(Protocol):
 
 def asset(name: str) -> str:
     resolve = cast(HubModule, transformers_hub).cached_file
-    result = resolve(REPOSITORY, name, revision=REVISION)
+    result = resolve(MODEL.repository, name, revision=MODEL.revision)
     if result is None:
         raise FileNotFoundError(name)
     return result
@@ -61,12 +59,12 @@ def asset(name: str) -> str:
 
 def load_engine() -> Model:
     config_loader = cast(Callable[..., object], AutoConfig.from_pretrained)
-    config = config_loader(REPOSITORY, revision=REVISION, trust_remote_code=True)
+    config = config_loader(MODEL.repository, revision=MODEL.revision, trust_remote_code=True)
     object.__setattr__(
         config, "_tokenizer_paths", {name: asset(name) for name in ("e2e_tokenizer.model", "raw_tokenizer.model")}
     )
     dynamic_class = cast(DynamicModule, dynamic_module_utils).get_class_from_dynamic_module
-    model = dynamic_class("modeling_gigaam.GigaAMModel", REPOSITORY, revision=REVISION)(config)
+    model = dynamic_class("modeling_gigaam.GigaAMModel", MODEL.repository, revision=MODEL.revision)(config)
     model.load_state_dict(
         cast(SafeTensorModule, safetensors_torch).load_file(asset("model.safetensors"), device="cpu"), strict=True
     )
@@ -131,10 +129,8 @@ class ModelModule(Protocol):
     ) -> tuple[object, list[tuple[float, float]]]: ...
 
 
-SAMPLE_RATE = 16_000
-SEGMENT_LIMIT_SECONDS = 60
-WINDOW_SAMPLES = 120 * SAMPLE_RATE
-EDGE_SAMPLES = 3 * SAMPLE_RATE
+class BackgroundBusyError(Exception):
+    pass
 
 
 class InferenceGate:
@@ -142,6 +138,19 @@ class InferenceGate:
         self._condition = Condition()
         self._waiting: tuple[deque[object], deque[object]] = (deque(), deque())
         self._active = False
+        self._background = Lock()
+
+    @contextmanager
+    def job(self, *, required: bool) -> Iterator[None]:
+        if not required:
+            yield
+            return
+        if not self._background.acquire(blocking=False):
+            raise BackgroundBusyError
+        try:
+            yield
+        finally:
+            self._background.release()
 
     @contextmanager
     def hold(self, *, interactive: bool = False) -> Iterator[None]:
@@ -181,7 +190,7 @@ def _decode(
     words, metrics, measure_stage, interactive = options
     with _stage(measure_stage, metrics, "pcm_to_tensor"):
         waveform = torch.frombuffer(bytearray(pcm), dtype=torch.int16).float().unsqueeze(0) / 32768
-        lengths = torch.tensor([len(pcm) // 2])
+        lengths = torch.tensor([len(pcm) // AUDIO.pcm_sample_bytes])
     queued = time.perf_counter()
     with lock.hold(interactive=interactive), torch.inference_mode():
         metrics["queue_seconds"] = cast(float, metrics.get("queue_seconds", 0)) + time.perf_counter() - queued
@@ -207,11 +216,11 @@ def _decode(
         metrics["output_text_tokens"] = cast(int, metrics.get("output_text_tokens", 0)) + len(
             engine.model.decodings["e2e"].tokenizer.model.encode(text)
         )
-    offset = start / SAMPLE_RATE
+    offset = start / AUDIO.sample_rate
     return {
         "text": text,
         "start": offset,
-        "end": offset + len(pcm) // 2 / SAMPLE_RATE,
+        "end": offset + len(pcm) // AUDIO.pcm_sample_bytes / AUDIO.sample_rate,
         "words": [
             {"word": word.text, "start": round(offset + word.start, 3), "end": round(offset + word.end, 3)}
             for word in word_items or []
@@ -220,15 +229,20 @@ def _decode(
 
 
 def _window_advance(boundaries: list[tuple[float, float]], window_samples: int, final: bool) -> int:
-    if not final and boundaries and round(boundaries[-1][1] * SAMPLE_RATE) > window_samples - EDGE_SAMPLES:
+    if (
+        not final
+        and boundaries
+        and round(boundaries[-1][1] * AUDIO.sample_rate)
+        > window_samples - (SCHEDULING.window_edge_seconds * AUDIO.sample_rate)
+    ):
         pending = boundaries.pop()
-        return round(pending[0] * SAMPLE_RATE)
+        return round(pending[0] * AUDIO.sample_rate)
     return (
         window_samples
         if final
         else max(
-            window_samples - EDGE_SAMPLES,
-            round(boundaries[-1][1] * SAMPLE_RATE) if boundaries else 0,
+            window_samples - (SCHEDULING.window_edge_seconds * AUDIO.sample_rate),
+            round(boundaries[-1][1] * AUDIO.sample_rate) if boundaries else 0,
         )
     )
 
@@ -237,6 +251,7 @@ class TranscribeOptions(TypedDict, total=False):
     words: bool
     metrics: dict[str, object] | None
     measure_stage: Stage | None
+    background_reserved: bool
 
 
 def transcribe(
@@ -247,19 +262,40 @@ def transcribe(
     **options: Unpack[TranscribeOptions],
 ) -> list[Segment]:
     """Transcribe a seekable PCM16 mono 16 kHz file; return global segment times."""
-    if unknown := options.keys() - {"words", "metrics", "measure_stage"}:
+    interactive = (
+        not options.get("background_reserved", False) and samples < SCHEDULING.call_seconds * AUDIO.sample_rate
+    )
+    with inference_gate.job(required=not interactive and not options.get("background_reserved", False)):
+        return _transcribe(engine, inference_gate, pcm_file, samples, interactive=interactive, **options)
+
+
+def _transcribe(
+    engine: Model,
+    inference_gate: InferenceGate,
+    pcm_file: PCM,
+    samples: int,
+    *,
+    interactive: bool,
+    **options: Unpack[TranscribeOptions],
+) -> list[Segment]:
+    if unknown := options.keys() - {"words", "metrics", "measure_stage", "background_reserved"}:
         raise TypeError(f"Unexpected options: {unknown}")
     words = options.get("words", False)
     metrics = options.get("metrics")
     measure_stage = options.get("measure_stage")
     metrics = metrics if metrics is not None else {}
-    interactive = samples < SEGMENT_LIMIT_SECONDS * SAMPLE_RATE
-    if samples <= 30 * SAMPLE_RATE:
+    if samples <= SCHEDULING.direct_seconds * AUDIO.sample_rate:
         pcm_file.seek(0)
         result = [
-            _decode(engine, inference_gate, pcm_file.read(samples * 2), 0, (words, metrics, measure_stage, interactive))
+            _decode(
+                engine,
+                inference_gate,
+                pcm_file.read(samples * AUDIO.pcm_sample_bytes),
+                0,
+                (words, metrics, measure_stage, interactive),
+            )
         ]
-        metrics["rtf"] = cast(float, metrics["inference_seconds"]) / (samples / SAMPLE_RATE)
+        metrics["rtf"] = cast(float, metrics["inference_seconds"]) / (samples / AUDIO.sample_rate)
         return result
 
     metrics["audio_path"] = cast(str, metrics.get("audio_path", "pcm")) + "_longform"
@@ -274,15 +310,17 @@ def transcribe(
     position = 0
     with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
         while position < samples:
-            pcm_file.seek(position * 2)
-            pcm = pcm_file.read(min(WINDOW_SAMPLES, samples - position) * 2)
-            window_samples = len(pcm) // 2
+            pcm_file.seek(position * AUDIO.pcm_sample_bytes)
+            pcm = pcm_file.read(
+                min((SCHEDULING.window_seconds * AUDIO.sample_rate), samples - position) * AUDIO.pcm_sample_bytes
+            )
+            window_samples = len(pcm) // AUDIO.pcm_sample_bytes
             if not window_samples:
                 raise EOFError("PCM file ended before its declared sample count")
             audio.seek(0)
             audio.truncate()
             with wave.open(audio, "wb") as wav:
-                wav.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+                wav.setparams((1, AUDIO.pcm_sample_bytes, AUDIO.sample_rate, 0, "NONE", "not compressed"))
                 wav.writeframes(pcm)
             audio.flush()
             metrics["ffmpeg_runs"] = cast(int, metrics.get("ffmpeg_runs", 0)) + 1
@@ -290,21 +328,21 @@ def transcribe(
             with inference_gate.hold(interactive=interactive), torch.inference_mode():
                 _, boundaries = module._segment_audio_file(
                     audio.name,
-                    SAMPLE_RATE,
+                    AUDIO.sample_rate,
                     vad=vad,
-                    vad_batch_size=1,
-                    merge_gap=2.0,
-                    strict_limit_duration=SEGMENT_LIMIT_SECONDS,
+                    vad_batch_size=SCHEDULING.vad_batch_size,
+                    merge_gap=SCHEDULING.merge_gap_seconds,
+                    strict_limit_duration=SCHEDULING.segment_seconds,
                 )
             metrics["vad_seconds"] = cast(float, metrics.get("vad_seconds", 0)) + time.perf_counter() - vad_started
             advance = _window_advance(boundaries, window_samples, position + window_samples == samples)
             for start, end in boundaries:
-                first = round(start * SAMPLE_RATE)
+                first = round(start * AUDIO.sample_rate)
                 result.append(
                     _decode(
                         engine,
                         inference_gate,
-                        pcm[first * 2 : round(end * SAMPLE_RATE) * 2],
+                        pcm[first * AUDIO.pcm_sample_bytes : round(end * AUDIO.sample_rate) * AUDIO.pcm_sample_bytes],
                         position + first,
                         (words, metrics, measure_stage, interactive),
                     )
@@ -313,6 +351,6 @@ def transcribe(
                 raise RuntimeError("GigaAM segmentation did not advance")
             position += advance
             metrics["segments_completed"] = len(result)
-            metrics["audio_processed_seconds"] = position / SAMPLE_RATE
-    metrics["longform_rtf"] = cast(float, metrics.get("inference_seconds", 0)) / (samples / SAMPLE_RATE)
+            metrics["audio_processed_seconds"] = position / AUDIO.sample_rate
+    metrics["longform_rtf"] = cast(float, metrics.get("inference_seconds", 0)) / (samples / AUDIO.sample_rate)
     return result

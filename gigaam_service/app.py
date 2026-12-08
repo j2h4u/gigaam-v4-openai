@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -22,18 +23,17 @@ from starlette.formparsers import MultiPartException
 from starlette.responses import Response
 
 from gigaam_service.audio_io import AudioDecodeError, UploadStorageError, UploadTooLargeError, decode_pcm, upload_form
-from gigaam_service.gigaam_adapter import REVISION, InferenceGate, load_engine
+from gigaam_service.config import AUDIO, MODEL, RUNTIME, SCHEDULING
+from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate, load_engine
 from gigaam_service.gigaam_adapter import transcribe as recognize
 from gigaam_service.transcription import AudioDurationError, AudioStorageError, Result, transcribe_audio
 
-MODEL = "gigaam-v4"
 TRANSCRIPTIONS = "/v1/audio/transcriptions"
-MAX_BYTES = 12 * 1024**3
 API_KEY = os.environ["API_KEY"]
 if not API_KEY:
     raise ValueError("API_KEY is required")
 
-torch.set_num_threads(4)
+torch.set_num_threads(RUNTIME.torch_threads)
 
 
 engine = load_engine()
@@ -46,9 +46,9 @@ request_log.propagate = False
 request_log.addHandler(logging.StreamHandler())
 request_log.addHandler(
     RotatingFileHandler(
-        "/state/requests.jsonl",
-        maxBytes=20 * 1024 * 1024,
-        backupCount=4,
+        RUNTIME.request_log_path,
+        maxBytes=RUNTIME.request_log_max_bytes,
+        backupCount=RUNTIME.request_log_backups,
         encoding="utf-8",
     )
 )
@@ -141,11 +141,13 @@ async def authorize_request(
         response = error(request, 401, "Invalid API key")
     elif request.method == "POST" and path == TRANSCRIPTIONS:
         size = request.headers.get("content-length")
-        if size is not None and (not size.isdecimal() or int(size) > MAX_BYTES):
+        if size is not None and (not size.isdecimal() or int(size) > AUDIO.max_body_bytes):
             response = error(
                 request,
                 413 if size.isdecimal() else 400,
-                "Upload exceeds 12 GiB" if size.isdecimal() else "Invalid Content-Length",
+                f"Upload exceeds {AUDIO.max_body_bytes // 1024**3} GiB"
+                if size.isdecimal()
+                else "Invalid Content-Length",
             )
         else:
             response = await call_next(request)
@@ -186,8 +188,8 @@ async def log_request(request: Request, call_next: Callable[[Request], Awaitable
                     "method": request.method,
                     "route": path if path in {"/health", "/v1/models", TRANSCRIPTIONS} else None,
                     "status": status,
-                    "model": MODEL,
-                    "revision": REVISION,
+                    "model": MODEL.name,
+                    "revision": MODEL.revision,
                     "runtime": "pytorch",
                     "runtime_version": torch.__version__,
                     "request_seconds": round(elapsed, 6),
@@ -204,7 +206,7 @@ async def health() -> dict[str, str]:
 
 @app.get("/v1/models")
 def models() -> dict[str, object]:
-    return {"object": "list", "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "local"}]}
+    return {"object": "list", "data": [{"id": MODEL.name, "object": "model", "created": 0, "owned_by": "local"}]}
 
 
 OPTIONAL_DEFAULTS: dict[str, tuple[str | None, ...]] = {
@@ -232,7 +234,7 @@ def record_form_metrics(metrics: dict[str, object], form: FormData, granularitie
         ignored_options=ignored,
         form_fields=sorted(name for name in form if FORM_FIELD_NAME.fullmatch(name)),
         unknown_option_count=len(set(form) - FORM_FIELDS - OPTIONAL_DEFAULTS.keys()),
-        requested_model=model if model in {MODEL, "whisper-1"} else None,
+        requested_model=model if model in {MODEL.name, "whisper-1"} else None,
         response_format=response_format if response_format in {"json", "text", "verbose_json"} else None,
         timestamp_granularities=granularities,
         stream=stream if stream in ("true", "false", "True", "False", "0", "1") else None,
@@ -254,8 +256,8 @@ def validate_form(
 ) -> str | None:
     if not isinstance(file, UploadFile):
         return "An audio file is required"
-    if model not in {MODEL, "whisper-1"}:
-        return f"Use model {MODEL}"
+    if model not in {MODEL.name, "whisper-1"}:
+        return f"Use model {MODEL.name}"
     if response_format not in {"json", "text", "verbose_json"}:
         return "Supported response formats: json, text, verbose_json"
     if form.get("stream") not in (None, "", "false", "False", "0"):
@@ -265,6 +267,20 @@ def validate_form(
 
 @app.post(TRANSCRIPTIONS, response_model=None)
 async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dict[str, object]:
+    size = request.headers.get("content-length")
+    reserved = size is not None and size.isdecimal() and int(size) > SCHEDULING.call_body_bytes
+    try:
+        with inference_gate.job(required=reserved):
+            return await transcribe_request(request, background_reserved=reserved)
+    except BackgroundBusyError:
+        response = error(request, 429, "A long transcription is already running; please retry later")
+        response.headers["Retry-After"] = str(SCHEDULING.retry_after_seconds)
+        return response
+
+
+async def transcribe_request(
+    request: Request, *, background_reserved: bool
+) -> JSONResponse | PlainTextResponse | dict[str, object]:
     metrics = cast(dict[str, object], request.state.metrics)
     metrics.update(metrics_version=3, ffmpeg_runs=0)
     try:
@@ -280,27 +296,39 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
             file = cast(UploadFile, file)
             language = form.get("language") or "unknown"
             metrics["before_handler_seconds"] = round(time.perf_counter() - cast(float, request.state.started), 6)
-            result = await run_in_threadpool(
-                transcribe_audio,
-                metrics,
-                partial(decode_pcm, file, metrics),
-                partial(
-                    recognize,
-                    engine,
-                    inference_gate,
-                    words="word" in granularities,
-                    metrics=metrics,
-                    measure_stage=measure_stage,
-                ),
+            task = asyncio.create_task(
+                run_in_threadpool(
+                    transcribe_audio,
+                    metrics,
+                    partial(decode_pcm, file, metrics),
+                    partial(
+                        recognize,
+                        engine,
+                        inference_gate,
+                        words="word" in granularities,
+                        metrics=metrics,
+                        measure_stage=measure_stage,
+                        background_reserved=background_reserved,
+                    ),
+                )
             )
+            try:
+                result = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.gather(task, return_exceptions=True)
+                raise
     except MultiPartException, KeyError:
         return error(request, 400, "Invalid multipart form")
     except UploadTooLargeError:
-        return error(request, 413, "Upload exceeds 12 GiB")
+        return error(request, 413, f"Upload exceeds {AUDIO.max_body_bytes // 1024**3} GiB")
     except UploadStorageError, AudioStorageError:
         return error(request, 507, "Insufficient upload storage")
     except (AudioDecodeError, AudioDurationError) as exc:
-        message = "Unable to decode audio" if isinstance(exc, AudioDecodeError) else "Audio must contain up to 10 hours"
+        message = (
+            "Unable to decode audio"
+            if isinstance(exc, AudioDecodeError)
+            else f"Audio must contain up to {AUDIO.max_duration_seconds // 3600} hours"
+        )
         return error(request, 400, message)
 
     return format_result(result, response_format, granularities, language)
