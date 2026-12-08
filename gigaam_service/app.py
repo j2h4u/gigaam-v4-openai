@@ -34,6 +34,7 @@ if not API_KEY:
     raise ValueError("API_KEY is required")
 
 torch.set_num_threads(RUNTIME.torch_threads)
+logging.getLogger("uvicorn.error").info("PyTorch CPU threads: %d", RUNTIME.torch_threads)
 
 
 engine = load_engine()
