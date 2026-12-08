@@ -76,15 +76,16 @@ def spooled_pcm(memory_limit: int) -> Iterator[tempfile.SpooledTemporaryFile[byt
 def transcribe_audio(metrics: dict[str, object], decode_pcm: Decode, recognize: Recognize) -> Result:
     started = time.perf_counter()
     samples = 0
-    with decode_pcm() as chunks:
-        memory_limit = 20 * 1024**2 if metrics.get("upload_storage") == "memory" else 1_000_000
-        with spooled_pcm(memory_limit) as pcm:
+    with ExitStack() as stack:
+        with decode_pcm() as chunks:
+            memory_limit = 20 * 1024**2 if metrics.get("upload_storage") == "memory" else 1_000_000
+            pcm = stack.enter_context(spooled_pcm(memory_limit))
             samples = write_pcm(chunks, pcm)
-            samples //= 2
-            metrics["pcm_storage"] = "disk" if getattr(pcm, "_rolled", False) else "memory"
-            metrics["audio_seconds"] = samples / SAMPLE_RATE
-            metrics["audio_prepare_seconds"] = round(time.perf_counter() - started, 6)
-            segments = recognize(pcm, samples)
+        samples //= 2
+        metrics["pcm_storage"] = "disk" if getattr(pcm, "_rolled", False) else "memory"
+        metrics["audio_seconds"] = samples / SAMPLE_RATE
+        metrics["audio_prepare_seconds"] = round(time.perf_counter() - started, 6)
+        segments = recognize(pcm, samples)
     return {
         "text": " ".join(segment["text"].strip() for segment in segments if segment["text"].strip()),
         "duration": samples / SAMPLE_RATE,

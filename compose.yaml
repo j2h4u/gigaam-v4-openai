@@ -5,6 +5,7 @@ services:
     container_name: gigaam-v4-openai
     build: .
     restart: unless-stopped
+    stop_grace_period: 20m
     ports:
       - "0.0.0.0:8092:8000"
     env_file: .env
@@ -16,6 +17,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     mem_limit: 4g
+    memswap_limit: 4g
     cpus: 4
     logging:
       driver: json-file

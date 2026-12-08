@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from threading import Lock
 from typing import cast
 
 import torch
@@ -23,7 +22,7 @@ from starlette.formparsers import MultiPartException
 from starlette.responses import Response
 
 from gigaam_service.audio_io import AudioDecodeError, UploadStorageError, UploadTooLargeError, decode_pcm, upload_form
-from gigaam_service.gigaam_adapter import REVISION, load_engine
+from gigaam_service.gigaam_adapter import REVISION, InferenceGate, load_engine
 from gigaam_service.gigaam_adapter import transcribe as recognize
 from gigaam_service.transcription import AudioDurationError, AudioStorageError, Result, transcribe_audio
 
@@ -39,7 +38,7 @@ torch.set_num_threads(4)
 
 engine = load_engine()
 
-inference_lock = Lock()
+inference_gate = InferenceGate()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 request_log = logging.getLogger("gigaam.requests")
 request_log.setLevel(logging.INFO)
@@ -199,7 +198,7 @@ async def log_request(request: Request, call_next: Callable[[Request], Awaitable
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
@@ -288,7 +287,7 @@ async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dic
                 partial(
                     recognize,
                     engine,
-                    inference_lock,
+                    inference_gate,
                     words="word" in granularities,
                     metrics=metrics,
                     measure_stage=measure_stage,

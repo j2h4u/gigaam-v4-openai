@@ -6,9 +6,10 @@ import sys
 import tempfile
 import time
 import wave
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
-from threading import Lock
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from threading import Condition
 from typing import Protocol, TypedDict, Unpack, cast, runtime_checkable
 
 import safetensors.torch as safetensors_torch
@@ -131,8 +132,39 @@ class ModelModule(Protocol):
 
 
 SAMPLE_RATE = 16_000
+SEGMENT_LIMIT_SECONDS = 60
 WINDOW_SAMPLES = 120 * SAMPLE_RATE
 EDGE_SAMPLES = 3 * SAMPLE_RATE
+
+
+class InferenceGate:
+    def __init__(self) -> None:
+        self._condition = Condition()
+        self._waiting: tuple[deque[object], deque[object]] = (deque(), deque())
+        self._active = False
+
+    @contextmanager
+    def hold(self, *, interactive: bool = False) -> Iterator[None]:
+        ticket = object()
+        queue = self._waiting[0 if interactive else 1]
+        with self._condition:
+            queue.append(ticket)
+            try:
+                self._condition.wait_for(
+                    lambda: not self._active and queue[0] is ticket and (interactive or not self._waiting[0])
+                )
+            except BaseException:
+                queue.remove(ticket)
+                self._condition.notify_all()
+                raise
+            queue.popleft()
+            self._active = True
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._active = False
+                self._condition.notify_all()
 
 
 def _stage(measure_stage: Stage | None, metrics: dict[str, object], name: str) -> AbstractContextManager[None]:
@@ -141,18 +173,17 @@ def _stage(measure_stage: Stage | None, metrics: dict[str, object], name: str) -
 
 def _decode(
     engine: Model,
-    lock: Lock,
+    lock: InferenceGate,
     pcm: bytes,
     start: int,
-    options: tuple[bool, dict[str, object], Stage | None],
+    options: tuple[bool, dict[str, object], Stage | None, bool],
 ) -> Segment:
-    words, metrics, measure_stage = options
-    samples = len(pcm) // 2
+    words, metrics, measure_stage, interactive = options
     with _stage(measure_stage, metrics, "pcm_to_tensor"):
         waveform = torch.frombuffer(bytearray(pcm), dtype=torch.int16).float().unsqueeze(0) / 32768
-        lengths = torch.tensor([samples])
+        lengths = torch.tensor([len(pcm) // 2])
     queued = time.perf_counter()
-    with lock, torch.inference_mode():
+    with lock.hold(interactive=interactive), torch.inference_mode():
         metrics["queue_seconds"] = cast(float, metrics.get("queue_seconds", 0)) + time.perf_counter() - queued
         started = time.perf_counter()
         with _stage(measure_stage, metrics, "encoder"):
@@ -180,7 +211,7 @@ def _decode(
     return {
         "text": text,
         "start": offset,
-        "end": offset + samples / SAMPLE_RATE,
+        "end": offset + len(pcm) // 2 / SAMPLE_RATE,
         "words": [
             {"word": word.text, "start": round(offset + word.start, 3), "end": round(offset + word.end, 3)}
             for word in word_items or []
@@ -210,7 +241,7 @@ class TranscribeOptions(TypedDict, total=False):
 
 def transcribe(
     engine: Model,
-    inference_lock: Lock,
+    inference_gate: InferenceGate,
     pcm_file: PCM,
     samples: int,
     **options: Unpack[TranscribeOptions],
@@ -222,15 +253,18 @@ def transcribe(
     metrics = options.get("metrics")
     measure_stage = options.get("measure_stage")
     metrics = metrics if metrics is not None else {}
+    interactive = samples < SEGMENT_LIMIT_SECONDS * SAMPLE_RATE
     if samples <= 30 * SAMPLE_RATE:
         pcm_file.seek(0)
-        result = [_decode(engine, inference_lock, pcm_file.read(samples * 2), 0, (words, metrics, measure_stage))]
+        result = [
+            _decode(engine, inference_gate, pcm_file.read(samples * 2), 0, (words, metrics, measure_stage, interactive))
+        ]
         metrics["rtf"] = cast(float, metrics["inference_seconds"]) / (samples / SAMPLE_RATE)
         return result
 
     metrics["audio_path"] = cast(str, metrics.get("audio_path", "pcm")) + "_longform"
     module = cast(ModelModule, sys.modules[type(engine).__module__])
-    with inference_lock, torch.inference_mode():
+    with inference_gate.hold(interactive=interactive), torch.inference_mode():
         vad = getattr(engine, "_longform_vad", None)
         if vad is None:
             vad = module._load_vad_from_assets(*engine._longform_vad_asset_paths, device=engine.model._device)
@@ -253,27 +287,26 @@ def transcribe(
             audio.flush()
             metrics["ffmpeg_runs"] = cast(int, metrics.get("ffmpeg_runs", 0)) + 1
             vad_started = time.perf_counter()
-            with inference_lock, torch.inference_mode():
+            with inference_gate.hold(interactive=interactive), torch.inference_mode():
                 _, boundaries = module._segment_audio_file(
                     audio.name,
                     SAMPLE_RATE,
                     vad=vad,
                     vad_batch_size=1,
                     merge_gap=2.0,
-                    strict_limit_duration=60.0,
+                    strict_limit_duration=SEGMENT_LIMIT_SECONDS,
                 )
             metrics["vad_seconds"] = cast(float, metrics.get("vad_seconds", 0)) + time.perf_counter() - vad_started
             advance = _window_advance(boundaries, window_samples, position + window_samples == samples)
             for start, end in boundaries:
                 first = round(start * SAMPLE_RATE)
-                last = round(end * SAMPLE_RATE)
                 result.append(
                     _decode(
                         engine,
-                        inference_lock,
-                        pcm[first * 2 : last * 2],
+                        inference_gate,
+                        pcm[first * 2 : round(end * SAMPLE_RATE) * 2],
                         position + first,
-                        (words, metrics, measure_stage),
+                        (words, metrics, measure_stage, interactive),
                     )
                 )
             if advance <= 0:

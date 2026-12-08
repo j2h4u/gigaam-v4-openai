@@ -40,11 +40,17 @@ def test_pcm_spooling_and_duration(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
         transcription.tempfile, "SpooledTemporaryFile", lambda **_kwargs: original(max_size=1, dir=str(tmp_path))
     )
 
+    decoded = False
+
     @contextmanager
     def decode() -> Iterator[Iterator[bytes]]:
+        nonlocal decoded
+        decoded = False
         yield iter(chunks)
+        decoded = True
 
     def recognize(pcm: PCM, samples: int) -> list[Segment]:
+        assert decoded
         assert pcm.read() == b"\x00\x00" * 4
         assert samples == 4
         return [{"text": text, "start": 0, "end": 1, "words": []} for text in (" hello ", "", "world")]
