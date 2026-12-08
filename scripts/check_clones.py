@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import tempfile
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
@@ -90,15 +91,18 @@ def _write_review(output: Path, findings: list[CloneFinding]) -> None:
 
 
 def check(root: Path, output: Path) -> int:
-    findings = analyze(root, SOURCE_ROOTS, output)
-    _write_review(output, findings)
+    output.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="run-", dir=output)).resolve()
+    print(f"Clone gate run: {run}")
+    findings = analyze(root, SOURCE_ROOTS, run)
+    _write_review(run, findings)
     errors = validate_acceptances(root / LEDGER_NAME, findings)
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
         for finding in findings[:MAX_DISPLAY_FINDINGS]:
             print(f"  {finding.detector}: {finding.locations[0]} ~ {finding.locations[1]}", file=sys.stderr)
-        print(f"Inspect {output / 'review.json'}; fix duplication or record a reason for each accepted pair.")
+        print(f"Inspect {run / 'review.json'}; fix duplication or record a reason for each accepted pair.")
         return 1
     print(f"Clone gate passed: {len(findings)} reviewed findings across both detectors")
     return 0

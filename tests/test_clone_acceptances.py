@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import check_clones
 from scripts.check_clones import contract, validate_acceptances
 from scripts.clone_tools import CloneFinding
 
@@ -23,6 +24,28 @@ def _acceptance(reason: str = "Independent validation contracts") -> dict[str, o
 def test_new_clone_is_rejected(tmp_path: Path) -> None:
     path = _ledger(tmp_path / "ledger.json", [])
     assert "unreviewed" in validate_acceptances(path, [_finding()])[0]
+
+
+def test_failed_run_does_not_present_previous_review_as_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ledger(tmp_path / ".clone-acceptances.json", [])
+    monkeypatch.setattr(check_clones, "analyze", lambda *_args: [_finding()])
+    output = tmp_path / "reports"
+    assert check_clones.check(tmp_path, output) == 1
+    previous = next(output.glob("run-*/review.json"))
+    capsys.readouterr()
+
+    def fail(*_args: object) -> list[CloneFinding]:
+        raise ValueError("invalid inventory")
+
+    monkeypatch.setattr(check_clones, "analyze", fail)
+    with pytest.raises(ValueError, match="invalid inventory"):
+        check_clones.check(tmp_path, output)
+    current = Path(capsys.readouterr().out.strip().removeprefix("Clone gate run: "))
+    assert current != previous.parent
+    assert not (current / "review.json").exists()
+    assert previous.exists()
 
 
 def test_reviewed_pair_passes_and_third_copy_fails(tmp_path: Path) -> None:

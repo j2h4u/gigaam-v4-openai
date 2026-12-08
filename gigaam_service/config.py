@@ -56,12 +56,9 @@ class AudioConfig:
     multipart_max_field_bytes: int = 64 * 1024
     copy_chunk_bytes: int = 1024**2
     decoder_chunk_bytes: int = 64 * 1024
-    wav_read_seconds: int = 30
-    probe_timeout_seconds: int = 10
     decoder_read_timeout_seconds: int = 120
     decoder_exit_timeout_seconds: int = 5
     ffmpeg_path: str = "/usr/bin/ffmpeg"
-    ffprobe_path: str = "/usr/bin/ffprobe"
     formats: str = "wav,flac,mp3,mov,mp4,m4a,ogg,matroska,webm,mpeg,mpegts,aac,amr,ac3,ape,wv,aiff"
 
     @property
@@ -79,6 +76,10 @@ class SchedulingConfig:
     window_edge_seconds: int = 3
     merge_gap_seconds: float = 2.0
     vad_batch_size: int = 1
+    vad_pad_seconds: float = 0.2
+    vad_split_margin_fraction: float = 0.1
+    vad_split_slack_seconds: float = 0.001
+    vad_boundary_tolerance_seconds: float = 1e-9
 
     @property
     def call_body_bytes(self) -> int:

@@ -32,6 +32,41 @@ def test_offline_default_and_fresh_reports(tmp_path: Path, monkeypatch: pytest.M
     assert second["scope"] == ["gigaam_service", "scripts", "tests"]
 
 
+def test_interrupted_run_keeps_previous_report_and_publishes_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(clone_audit, "_run", Mock(return_value=""))
+    assert clone_audit.main(["--output", str(tmp_path)]) == 0
+    previous = _report(tmp_path)
+    monkeypatch.setattr(clone_audit, "_run", Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        clone_audit.main(["--output", str(tmp_path)])
+    current = _report(tmp_path)
+    assert current["state"] == "incomplete"
+    assert current["run"] != previous["run"]
+    assert json.loads((Path(str(previous["run"])) / "audit.json").read_text()) == previous
+    assert (tmp_path / "audit.json").resolve() == Path(str(current["run"])) / "audit.json"
+
+
+def test_older_run_cannot_replace_newer_pointer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    newer: list[dict[str, object]] = []
+
+    def interleave(*_args: object) -> str:
+        monkeypatch.setattr(clone_audit, "_run", Mock(return_value=""))
+        assert clone_audit.main(["--output", str(tmp_path)]) == 0
+        newer.append(_report(tmp_path))
+        return ""
+
+    monkeypatch.setattr(clone_audit, "_run", interleave)
+    assert clone_audit.main(["--output", str(tmp_path)]) == 0
+    current = _report(tmp_path)
+    reports = [_report(path.parent) for path in tmp_path.glob("run-*/audit.json")]
+    assert len(reports) == 2
+    assert all(report["state"] == "complete" for report in reports)
+    assert current == newer[0]
+    assert (tmp_path / "audit.json").resolve() == Path(str(current["run"])) / "audit.json"
+
+
 @pytest.mark.parametrize(
     "extra",
     [[], ["--endpoint", "https://example.invalid/v1"], ["--endpoint", "http://example.invalid/v1", "--model", "fixed"]],
