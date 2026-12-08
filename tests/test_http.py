@@ -291,7 +291,7 @@ def test_cancellation_keeps_reservation_until_worker_finishes(
         request.state.metrics = {}
         request.state.started = 0.0
         handler = cast(Callable[[Request], Awaitable[object]], vars(app)["transcribe"])
-        task = asyncio.create_task(handler(request))
+        task = asyncio.ensure_future(handler(request))
         try:
             assert await asyncio.to_thread(started.wait, 5)
             task.cancel()
