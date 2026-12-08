@@ -13,7 +13,7 @@ expose = ["AudioDecodeError", "UploadStorageError", "UploadTooLargeError", "deco
 
 [[interfaces]]
 from = ["gigaam_service.gigaam_adapter"]
-expose = ["REVISION", "load_engine", "transcribe"]
+expose = ["REVISION", "InferenceGate", "load_engine", "transcribe"]
 
 [[interfaces]]
 from = ["gigaam_service.transcription"]
