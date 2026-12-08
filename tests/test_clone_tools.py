@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from scripts import clone_tools
+from scripts import check_clones, clone_tools
 
 SOURCES = {"src/a.py": "alpha = 1\nbeta = 2\n", "src/b.py": "gamma = 3\ndelta = 4\n"}
 FUNCTION = """def calculate(values):
@@ -207,6 +207,41 @@ def test_empty_scope_writes_empty_report(tmp_path: Path) -> None:
     output = tmp_path / "report"
     assert clone_tools.analyze(tmp_path, ("src",), output) == []
     assert '"input_files": 0' in (output / "findings.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.integration
+def test_overlapping_native_gates_keep_each_runs_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roots = []
+    for name in ("a", "b"):
+        root = tmp_path / name
+        for directory in check_clones.SOURCE_ROOTS:
+            (root / directory).mkdir(parents=True)
+        (root / ".clone-acceptances.json").write_text(
+            json.dumps({"schema_version": 1, "contract": check_clones.contract(), "accepted": []})
+        )
+        roots.append(root)
+    for name in ("first.py", "second.py"):
+        (roots[0] / "scripts" / name).write_text(FUNCTION)
+        (roots[1] / "scripts" / name).write_text(f"{name.split('.')[0]} = 1\n")
+    output = tmp_path / "shared"
+    original = clone_tools._run
+    nested: list[int] = []
+
+    def interleave(arguments: list[str], cwd: Path) -> str:
+        result = original(arguments, cwd)
+        if Path(arguments[0]).name == "jscpd" and "--output" in arguments and not nested:
+            nested.append(-1)
+            nested[0] = check_clones.check(roots[1], output)
+        return result
+
+    monkeypatch.setattr(clone_tools, "_run", interleave)
+    assert check_clones.check(roots[0], output) == 1
+    assert nested == [0]
+    reports = [cast("dict[str, object]", json.loads(path.read_text())) for path in output.glob("run-*/review.json")]
+    findings = [report["findings"] for report in reports]
+    assert all(isinstance(items, list) for items in findings)
+    assert min(len(cast("list[object]", items)) for items in findings) == 0
+    assert max(len(cast("list[object]", items)) for items in findings) > 0
 
 
 @pytest.mark.integration

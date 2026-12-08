@@ -19,4 +19,4 @@ COPY --from=dependencies /opt/venv /opt/venv
 COPY gigaam_service ./gigaam_service
 USER 10001:10001
 HEALTHCHECK --interval=20s --timeout=5s --start-period=10m CMD ["curl", "--fail", "--silent", "--show-error", "--max-time", "3", "http://127.0.0.1:8000/health"]
-CMD ["uvicorn", "gigaam_service.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "gigaam_service.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import types
+import wave
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
@@ -14,6 +15,7 @@ import httpx
 import pytest
 from fastapi import Request
 from starlette.datastructures import FormData, UploadFile
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from conftest import Client
 from gigaam_service.transcription import PCM, Result, Segment
@@ -90,6 +92,24 @@ def test_optional_form_variations_are_ignored_and_logged(
     assert "private-" not in caplog.text
     request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
     assert request["request_id"] == response.headers["X-Request-ID"]
+    assert request["metrics_version"] == 5
+    assert cast(float, request["worker_await_seconds"]) == pytest.approx(
+        sum(cast(float, request[name]) for name in ("worker_queue_seconds", "worker_seconds", "worker_resume_seconds")),
+        abs=0.000003,
+    )
+    assert cast(float, request["request_seconds"]) == pytest.approx(
+        sum(
+            cast(float, request[name])
+            for name in (
+                "before_handler_seconds",
+                "worker_await_seconds",
+                "upload_cleanup_seconds",
+                "response_format_seconds",
+                "http_other_seconds",
+            )
+        ),
+        abs=0.000003,
+    )
     assert request["ignored_options"] == ["language", "temperature", "chunking_strategy", "timestamp_granularities"]
     assert request["unknown_option_count"] == 2
     assert request["form_fields"] == [
@@ -219,18 +239,18 @@ def test_estimated_length_reservation(
     service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch, extra: int, reserved: bool
 ) -> None:
     from gigaam_service.config import SCHEDULING
-    from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate
+    from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate, RequestLease
 
     app, client = service
     gate = InferenceGate()
     monkeypatch.setattr(app, "inference_gate", gate)
 
-    async def handle(_request: object, *, background_reserved: bool) -> dict[str, bool]:
-        assert background_reserved is reserved
+    async def handle(request: Request) -> dict[str, bool]:
+        assert cast(RequestLease, request.state.lease).reserved_for(gate) is reserved
         if reserved:
             with pytest.raises(BackgroundBusyError), gate.job(required=True):
                 pass
-        return {"reserved": background_reserved}
+        return {"reserved": reserved}
 
     monkeypatch.setattr(app, "transcribe_request", handle)
     response = post(client, headers={**AUTH, "Content-Length": str(SCHEDULING.call_body_bytes + extra)})
@@ -249,8 +269,7 @@ def test_estimated_length_releases_reservation_on_error(
     gate = InferenceGate()
     monkeypatch.setattr(app, "inference_gate", gate)
 
-    async def fail(_request: object, *, background_reserved: bool) -> dict[str, bool]:
-        assert background_reserved
+    async def fail(_request: Request) -> dict[str, bool]:
         raise RuntimeError("failed")
 
     monkeypatch.setattr(app, "transcribe_request", fail)
@@ -260,8 +279,9 @@ def test_estimated_length_releases_reservation_on_error(
         pass
 
 
+@pytest.mark.parametrize("cancellations", [1, 2])
 def test_cancellation_keeps_reservation_until_worker_finishes(
-    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch, cancellations: int
 ) -> None:
     from gigaam_service.config import SCHEDULING
     from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate
@@ -270,17 +290,26 @@ def test_cancellation_keeps_reservation_until_worker_finishes(
     gate = InferenceGate()
     monkeypatch.setattr(app, "inference_gate", gate)
     started, release = threading.Event(), threading.Event()
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\0\0" * 160)
+    audio.seek(0)
 
-    def work(*_args: object) -> Result:
+    def work(_engine: object, _gate: object, pcm: PCM, _samples: int, **_kwargs: object) -> list[Segment]:
         started.set()
         assert release.wait(timeout=5)
-        return RESULT
+        assert pcm.read() == b"\0\0" * 160
+        return RESULT["segments"]
 
-    monkeypatch.setattr(app, "transcribe_audio", work)
+    monkeypatch.setattr(app, "recognize", work)
 
     @asynccontextmanager
     async def upload(_request: Request) -> AsyncIterator[FormData]:
-        yield FormData({"model": "gigaam-v4", "file": UploadFile(file=io.BytesIO(b"audio"))})
+        try:
+            yield FormData({"model": "gigaam-v4", "file": UploadFile(file=audio)})
+        finally:
+            audio.close()
 
     monkeypatch.setattr(app, "upload_form", upload)
 
@@ -294,9 +323,10 @@ def test_cancellation_keeps_reservation_until_worker_finishes(
         task = asyncio.ensure_future(handler(request))
         try:
             assert await asyncio.to_thread(started.wait, 5)
-            task.cancel()
-            done, _ = await asyncio.wait({task}, timeout=0.1)
-            assert not done
+            for _ in range(cancellations):
+                task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=0.05)
+                assert not done
             with pytest.raises(BackgroundBusyError), gate.job(required=True):
                 pass
         finally:
@@ -309,6 +339,141 @@ def test_cancellation_keeps_reservation_until_worker_finishes(
     asyncio.run(check())
 
 
+def reserve_late(early: bool, metrics: dict[str, object], _decode: object, recognize: partial[list[Segment]]) -> Result:
+    from gigaam_service.gigaam_adapter import RequestLease
+
+    if not early and metrics["upload_bytes"] == 1:
+        cast(RequestLease, recognize.keywords["lease"]).reserve()
+    return RESULT
+
+
+@pytest.mark.parametrize("early", [True, False])
+@pytest.mark.parametrize("send_fails", [True, False])
+def test_reservation_lasts_through_response_send(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch, early: bool, send_fails: bool
+) -> None:
+    from gigaam_service.config import SCHEDULING
+    from gigaam_service.gigaam_adapter import InferenceGate
+
+    app, _ = service
+    monkeypatch.setattr(app, "inference_gate", InferenceGate())
+
+    monkeypatch.setattr(app, "transcribe_audio", partial(reserve_late, early))
+
+    async def check() -> None:
+        sending, release = asyncio.Event(), asyncio.Event()
+        asgi_app = cast(ASGIApp, app.app)
+
+        async def delayed(scope: Scope, receive: Receive, send: Send) -> None:
+            async def send_with_barrier(message: Message) -> None:
+                if message["type"] == "http.response.body":
+                    sending.set()
+                    await release.wait()
+                    if send_fails:
+                        raise OSError("send failed")
+                await send(message)
+
+            await asgi_app(scope, receive, send_with_barrier)
+
+        async with (
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=delayed), base_url="http://test") as slow,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi_app), base_url="http://test") as client,
+        ):
+            headers = dict(AUTH)
+            if early:
+                headers["Content-Length"] = str(SCHEDULING.call_body_bytes + 1)
+            kwargs = {"headers": headers, "data": {"model": "gigaam-v4"}, "files": {"file": ("a.wav", b"a")}}
+
+            def request(client: httpx.AsyncClient) -> httpx.Request:
+                built = client.build_request("POST", PATH, **kwargs)
+                if not early:
+                    del built.headers["content-length"]
+                return built
+
+            task = asyncio.create_task(slow.send(request(slow)))
+            await asyncio.wait_for(sending.wait(), 5)
+            response = await client.send(request(client))
+            assert response.status_code == 429
+            assert response.headers["retry-after"] == str(SCHEDULING.retry_after_seconds)
+            short = await client.post(PATH, headers=AUTH, data={"model": "gigaam-v4"}, files={"file": ("a.wav", b"ab")})
+            assert short.status_code == 200
+            release.set()
+            if send_fails:
+                with pytest.raises(OSError, match="send failed"):
+                    await task
+            else:
+                assert (await task).status_code == 200
+            assert (await client.post(PATH, **kwargs)).status_code == 200
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("header,status", [({}, 401), ({**AUTH, "Content-Length": "999999999999"}, 413)])
+def test_prefixed_route_checks_before_receiving_body(
+    service: tuple[types.ModuleType, Client], header: dict[str, str], status: int
+) -> None:
+    app, _ = service
+
+    async def check() -> None:
+        async def body() -> AsyncIterator[bytes]:
+            pytest.fail("request body was read")
+            yield b""
+
+        transport = httpx.ASGITransport(app=cast(ASGIApp, app.app), root_path="/prefix")
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/prefix" + PATH, headers=header, content=body())
+        assert response.status_code == status
+
+    asyncio.run(check())
+
+
+def test_disconnect_during_upload_releases_both_reservations(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.requests import ClientDisconnect
+
+    from gigaam_service import audio_io
+    from gigaam_service.config import SCHEDULING
+    from gigaam_service.gigaam_adapter import InferenceGate
+
+    app, _ = service
+    slots = threading.BoundedSemaphore(1)
+    gate = InferenceGate()
+    monkeypatch.setattr(audio_io, "_memory_slots", slots)
+    monkeypatch.setattr(app, "inference_gate", gate)
+    monkeypatch.setattr(app, "transcribe_audio", lambda *_args: pytest.fail("disconnected before recognition"))
+    messages: list[Message] = [
+        {
+            "type": "http.request",
+            "body": b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n\r\naudio',
+            "more_body": True,
+        },
+        {"type": "http.disconnect"},
+    ]
+
+    async def check() -> None:
+        async def disconnected(scope: Scope, _receive: Receive, send: Send) -> None:
+            async def receive() -> Message:
+                return messages.pop(0)
+
+            await cast(ASGIApp, app.app)(scope, receive, send)
+
+        transport = httpx.ASGITransport(app=disconnected)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            headers = {
+                **AUTH,
+                "Content-Type": "multipart/form-data; boundary=x",
+                "Content-Length": str(SCHEDULING.call_body_bytes + 1),
+            }
+            with pytest.raises(ClientDisconnect):
+                await client.post(PATH, headers=headers)
+        with gate.job(required=True):
+            assert slots.acquire(blocking=False)
+            slots.release()
+
+    asyncio.run(check())
+
+
 @pytest.mark.integration
 def test_wav_upload_through_audio_pipeline(
     service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
@@ -317,6 +482,13 @@ def test_wav_upload_through_audio_pipeline(
     import wave
 
     app, client = service
+
+    def forbid_spool(_limit: int) -> None:
+        pytest.fail("Native WAV was copied to a second spool")
+
+    from gigaam_service import transcription
+
+    monkeypatch.setattr(transcription, "spooled_pcm", forbid_spool)
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))

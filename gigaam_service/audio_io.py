@@ -1,14 +1,14 @@
 import asyncio
-import json
 import os
 import shutil
 import tempfile
 import threading
 import time
 import wave
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from contextlib import ExitStack, asynccontextmanager, contextmanager
-from typing import BinaryIO, TypedDict, cast
+from collections.abc import AsyncGenerator, AsyncIterator, Buffer, Iterator
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from typing import BinaryIO, cast
 
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import parse_options_header
@@ -17,23 +17,9 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import Request
 
 from gigaam_service.config import AUDIO
+from gigaam_service.transcription import PreparedPCM
 
 _memory_slots = threading.BoundedSemaphore(AUDIO.memory_slots)
-
-
-class ProbeStream(TypedDict, total=False):
-    codec_name: str
-    sample_rate: str
-    channels: int
-
-
-class ProbeFormat(TypedDict, total=False):
-    format_name: str
-
-
-class ProbeResult(TypedDict, total=False):
-    streams: list[ProbeStream]
-    format: ProbeFormat
 
 
 class UploadTooLargeError(Exception):
@@ -48,15 +34,54 @@ class AudioDecodeError(Exception):
     pass
 
 
+class UploadSpool(tempfile.SpooledTemporaryFile[bytes]):
+    memory_reserved: bool = False
+    next_disk_check: int = 0
+    _max_size: int
+    _rolled: bool
+
+    def write(self, s: Buffer) -> int:
+        size = self.tell() + memoryview(s).nbytes
+        if size > self._max_size and size >= self.next_disk_check:
+            pending = memoryview(s).nbytes if self._rolled else size
+            if shutil.disk_usage(AUDIO.spool_directory).free < pending + AUDIO.upload_disk_reserve_bytes:
+                raise UploadStorageError
+            self.next_disk_check = size + AUDIO.upload_disk_reserve_bytes
+        return super().write(s)
+
+
 class UploadParser(MultiPartParser):
+    memory_reserved: bool = False
+    complete: bool = False
+    header_bytes: int = 0
+
+    def on_part_begin(self) -> None:
+        self.header_bytes = 0
+        super().on_part_begin()
+
+    def on_header_field(self, data: bytes, start: int, end: int) -> None:
+        self.check_header_size(end - start)
+        super().on_header_field(data, start, end)
+
+    def on_header_value(self, data: bytes, start: int, end: int) -> None:
+        self.check_header_size(end - start)
+        super().on_header_value(data, start, end)
+
+    def check_header_size(self, size: int) -> None:
+        self.header_bytes += size
+        if self.header_bytes > AUDIO.multipart_max_field_bytes:
+            raise MultiPartException("Multipart headers too large")
+
+    def on_end(self) -> None:
+        self.complete = True
+
     def on_headers_finished(self) -> None:
         super().on_headers_finished()
         if self._current_part.file is not None:
             previous = self._current_part.file.file
             with ExitStack() as stack:
-                replacement = stack.enter_context(
-                    tempfile.SpooledTemporaryFile(max_size=self.spool_max_size, dir=AUDIO.spool_directory)
-                )
+                replacement = stack.enter_context(UploadSpool(max_size=self.spool_max_size, dir=AUDIO.spool_directory))
+                replacement.memory_reserved = self.memory_reserved
                 self._current_part.file.file = cast(BinaryIO, replacement)
                 self._files_to_close_on_error[-1] = replacement
                 stack.pop_all()
@@ -70,120 +95,73 @@ async def upload_form(request: Request) -> AsyncIterator[FormData]:
         raise MultiPartException("Expected multipart/form-data")
     reserved = _memory_slots.acquire(blocking=False)
     total = 0
-    next_check = 0
-    form = None
+    parser = None
 
     async def stream() -> AsyncGenerator[bytes]:
-        nonlocal total, next_check
+        nonlocal total
         async for chunk in request.stream():
             total += len(chunk)
             if total > AUDIO.max_body_bytes:
                 raise UploadTooLargeError
-            if total >= next_check:
-                # Leave space for the current write and filesystem metadata.
-                if shutil.disk_usage(AUDIO.spool_directory).free < len(chunk) + AUDIO.upload_disk_reserve_bytes:
-                    raise UploadStorageError
-                next_check = total + AUDIO.upload_disk_reserve_bytes
             yield chunk
 
-    parser = UploadParser(
-        request.headers,
-        stream(),
-        max_files=AUDIO.multipart_max_files,
-        max_fields=AUDIO.multipart_max_fields,
-        max_part_size=AUDIO.multipart_max_field_bytes,
-    )
-    parser.spool_max_size = AUDIO.memory_spool_bytes if reserved else 1
     try:
+        parser = UploadParser(
+            request.headers,
+            stream(),
+            max_files=AUDIO.multipart_max_files,
+            max_fields=AUDIO.multipart_max_fields,
+            max_part_size=AUDIO.multipart_max_field_bytes,
+        )
+        parser.spool_max_size = AUDIO.memory_spool_bytes if reserved else 1
+        parser.memory_reserved = reserved
         try:
             form = await parser.parse()
         except OSError as exc:
             raise UploadStorageError from exc
         except MultipartParseError as exc:
             raise MultiPartException("Malformed multipart body") from exc
+        if not parser.complete:
+            raise MultiPartException("Incomplete multipart body")
         yield form
     finally:
-        await close_upload(form, parser, reserved)
+        await close_upload(parser, reserved)
 
 
-async def close_upload(form: FormData | None, parser: UploadParser, reserved: bool) -> None:
-    if form is not None:
-        await form.close()
-    else:
-        for temporary in parser._files_to_close_on_error:
-            temporary.close()
-    if reserved:
-        _memory_slots.release()
+async def close_upload(parser: UploadParser | None, reserved: bool) -> None:
+    async with AsyncExitStack() as stack:
+        if reserved:
+            stack.callback(_memory_slots.release)
+        if parser is not None:
+            for temporary in parser._files_to_close_on_error:
+                upload = UploadFile(file=cast(BinaryIO, temporary))
+                stack.push_async_callback(upload.close)
 
 
 def prepare_fd(file: BinaryIO) -> tuple[int, int | None, bool]:
     memory_fd = None
     memory_reserved = False
     try:
-        if not getattr(file, "_rolled", True) and _memory_slots.acquire(blocking=False):
-            memory_reserved = True
-            memory_fd = os.memfd_create("gigaam-upload", os.MFD_CLOEXEC)
-            while chunk := file.read(AUDIO.copy_chunk_bytes):
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(memory_fd, view) :]
-            os.lseek(memory_fd, 0, os.SEEK_SET)
-            fd = memory_fd
-        else:
-            memory_fd = os.open(f"/proc/self/fd/{file.fileno()}", os.O_RDONLY | os.O_CLOEXEC)
-            fd = memory_fd
+        with ExitStack() as stack:
+            if not getattr(file, "_rolled", True) and (
+                getattr(file, "memory_reserved", False) or (memory_reserved := _memory_slots.acquire(blocking=False))
+            ):
+                if memory_reserved:
+                    stack.callback(_memory_slots.release)
+                memory_fd = os.memfd_create("gigaam-upload", os.MFD_CLOEXEC)
+                stack.callback(os.close, memory_fd)
+                while chunk := file.read(AUDIO.copy_chunk_bytes):
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(memory_fd, view) :]
+                os.lseek(memory_fd, 0, os.SEEK_SET)
+            else:
+                memory_fd = os.open(f"/proc/self/fd/{file.fileno()}", os.O_RDONLY | os.O_CLOEXEC)
+                stack.callback(os.close, memory_fd)
+            stack.pop_all()
     except OSError as exc:
-        if memory_fd is not None:
-            os.close(memory_fd)
-        if memory_reserved:
-            _memory_slots.release()
         raise UploadStorageError from exc
-    return fd, memory_fd, memory_reserved
-
-
-async def probe_audio(fd: int, metrics: dict[str, object]) -> None:
-    probe_started = time.perf_counter()
-    process = None
-    try:
-        process = await asyncio.create_subprocess_exec(
-            AUDIO.ffprobe_path,
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            AUDIO.formats,
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "format=format_name:stream=codec_name,sample_rate,channels",
-            "-of",
-            "json",
-            "/proc/self/fd/0",
-            stdin=fd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=AUDIO.probe_timeout_seconds)
-        if process.returncode:
-            raise ValueError("ffprobe failed")
-        info = cast(ProbeResult, json.loads(output))
-        empty_stream: ProbeStream = {}
-        stream_info = next(iter(info.get("streams", [])), empty_stream)
-        sample_rate = stream_info.get("sample_rate")
-        metrics.update(
-            input_container=info.get("format", {}).get("format_name"),
-            input_codec=stream_info.get("codec_name"),
-            input_sample_rate=int(sample_rate) if sample_rate else None,
-            input_channels=stream_info.get("channels"),
-        )
-    except TimeoutError, ValueError, OSError:
-        metrics["audio_probe_failed"] = True
-    finally:
-        if process is not None and process.returncode is None:
-            process.kill()
-            await process.communicate()
-        metrics["ffprobe_seconds"] = round(time.perf_counter() - probe_started, 6)
+    return memory_fd, memory_fd, memory_reserved
 
 
 def read_ffmpeg(runner: asyncio.Runner, process: asyncio.subprocess.Process) -> Iterator[bytes]:
@@ -197,7 +175,11 @@ def read_ffmpeg(runner: asyncio.Runner, process: asyncio.subprocess.Process) -> 
         except TimeoutError as exc:
             raise AudioDecodeError("Audio decoder timed out") from exc
         if not chunk:
-            if runner.run(asyncio.wait_for(process.wait(), timeout=AUDIO.decoder_exit_timeout_seconds)) or pending:
+            try:
+                exit_code = runner.run(asyncio.wait_for(process.wait(), timeout=AUDIO.decoder_exit_timeout_seconds))
+            except TimeoutError as exc:
+                raise AudioDecodeError("Audio decoder timed out") from exc
+            if exit_code or pending:
                 raise AudioDecodeError
             break
         chunk = pending + chunk
@@ -209,28 +191,36 @@ def read_ffmpeg(runner: asyncio.Runner, process: asyncio.subprocess.Process) -> 
             yield chunk
 
 
-def read_wav(wav: wave.Wave_read) -> Iterator[bytes]:
-    try:
-        remaining = wav.getnframes() * AUDIO.pcm_sample_bytes
-        while remaining:
-            chunk = wav.readframes(min(AUDIO.sample_rate * AUDIO.wav_read_seconds, remaining // AUDIO.pcm_sample_bytes))
-            if not chunk or len(chunk) % AUDIO.pcm_sample_bytes:
+@dataclass(frozen=True, slots=True)
+class WavPCM:
+    wav: wave.Wave_read
+
+    def seek(self, offset: int, /) -> int:
+        self.wav.setpos(offset // AUDIO.pcm_sample_bytes)
+        return offset
+
+    def read(self, size: int = -1, /) -> bytes:
+        try:
+            remaining = self.wav.getnframes() - self.wav.tell()
+            frames = remaining if size == -1 else min(remaining, size // AUDIO.pcm_sample_bytes)
+            pcm = self.wav.readframes(frames)
+            if len(pcm) != frames * AUDIO.pcm_sample_bytes:
                 raise AudioDecodeError("Truncated WAV audio")
-            remaining -= len(chunk)
-            yield chunk
-    except (wave.Error, EOFError, OSError) as exc:
-        raise AudioDecodeError from exc
+            return pcm
+        except (wave.Error, EOFError, OSError) as exc:
+            raise AudioDecodeError from exc
 
 
 def release_memory_fd(memory_fd: int | None, memory_reserved: bool) -> None:
-    if memory_fd is not None:
-        os.close(memory_fd)
-    if memory_reserved:
-        _memory_slots.release()
+    with ExitStack() as stack:
+        if memory_reserved:
+            stack.callback(_memory_slots.release)
+        if memory_fd is not None:
+            stack.callback(os.close, memory_fd)
 
 
 @contextmanager
-def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[Iterator[bytes]]:
+def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[PreparedPCM | Iterator[bytes]]:
     started = time.perf_counter()
     file = upload.file
     metrics["upload_storage"] = "disk" if getattr(file, "_rolled", True) else "memory"
@@ -255,17 +245,19 @@ def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[Itera
             direct = False
         if direct and wav is not None:
             metrics["audio_path"] = "direct_pcm"
-            try:
-                yield read_wav(wav)
-            finally:
-                metrics["audio_decode_seconds"] = round(time.perf_counter() - started, 6)
+            samples = wav.getnframes()
+            pcm = WavPCM(wav)
+            if 0 < samples <= AUDIO.max_duration_seconds * AUDIO.sample_rate:
+                pcm.seek((samples - 1) * AUDIO.pcm_sample_bytes)
+                pcm.read(AUDIO.pcm_sample_bytes)
+                pcm.seek(0)
+            metrics["audio_decode_seconds"] = round(time.perf_counter() - started, 6)
+            yield PreparedPCM(pcm, samples)
             return
     file.seek(0)
     fd, memory_fd, memory_reserved = prepare_fd(file)
     try:
         with asyncio.Runner() as runner:
-            runner.run(probe_audio(fd, metrics))
-            os.lseek(fd, 0, os.SEEK_SET)
             metrics["audio_path"] = "ffmpeg_pcm"
             metrics["ffmpeg_runs"] = cast(int, metrics.get("ffmpeg_runs", 0)) + 1
             try:

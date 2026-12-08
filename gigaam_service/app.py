@@ -17,14 +17,16 @@ from typing import cast
 import torch
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette._utils import get_route_path
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException
 from starlette.responses import Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from gigaam_service.audio_io import AudioDecodeError, UploadStorageError, UploadTooLargeError, decode_pcm, upload_form
 from gigaam_service.config import AUDIO, MODEL, RUNTIME, SCHEDULING
-from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate, load_engine
+from gigaam_service.gigaam_adapter import BackgroundBusyError, InferenceGate, RequestLease, load_engine
 from gigaam_service.gigaam_adapter import transcribe as recognize
 from gigaam_service.transcription import AudioDurationError, AudioStorageError, Result, transcribe_audio
 
@@ -41,6 +43,24 @@ engine = load_engine()
 
 inference_gate = InferenceGate()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class LeaseMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        lease = RequestLease(inference_gate)
+        scope.setdefault("state", {})["lease"] = lease
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            lease.close()
+
+
 request_log = logging.getLogger("gigaam.requests")
 request_log.setLevel(logging.INFO)
 request_log.propagate = False
@@ -161,7 +181,7 @@ async def authorize_request(
 async def log_request(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     started = time.perf_counter()
     request_id = secrets.token_hex(8)
-    path = request.url.path
+    path = get_route_path(request.scope)
     metrics: dict[str, object] = {}
     request.state.metrics = metrics
     request.state.started = started
@@ -174,6 +194,17 @@ async def log_request(request: Request, call_next: Callable[[Request], Awaitable
         return response
     finally:
         elapsed = time.perf_counter() - started
+        if "response_format_seconds" in metrics:
+            accounted = sum(
+                cast(float, metrics[name])
+                for name in (
+                    "before_handler_seconds",
+                    "worker_await_seconds",
+                    "upload_cleanup_seconds",
+                    "response_format_seconds",
+                )
+            )
+            metrics["http_other_seconds"] = round(max(0.0, elapsed - accounted), 6)
         if counters_before:
             metrics["linux_deltas"] = {
                 key: value - counters_before[key]
@@ -198,6 +229,9 @@ async def log_request(request: Request, call_next: Callable[[Request], Awaitable
                 }
             )
         )
+
+
+app.add_middleware(LeaseMiddleware)
 
 
 @app.get("/health")
@@ -270,20 +304,62 @@ def validate_form(
 async def transcribe(request: Request) -> JSONResponse | PlainTextResponse | dict[str, object]:
     size = request.headers.get("content-length")
     reserved = size is not None and size.isdecimal() and int(size) > SCHEDULING.call_body_bytes
+    lease = getattr(request.state, "lease", None)
+    own_lease = lease is None
+    if own_lease:
+        lease = RequestLease(inference_gate)
+        request.state.lease = lease
+    lease.worker_started()
     try:
-        with inference_gate.job(required=reserved):
-            return await transcribe_request(request, background_reserved=reserved)
+        if reserved:
+            lease.reserve()
+        return await transcribe_request(request)
     except BackgroundBusyError:
         response = error(request, 429, "A long transcription is already running; please retry later")
         response.headers["Retry-After"] = str(SCHEDULING.retry_after_seconds)
         return response
+    finally:
+        if own_lease:
+            lease.close()
+        lease.worker_finished()
 
 
-async def transcribe_request(
-    request: Request, *, background_reserved: bool
-) -> JSONResponse | PlainTextResponse | dict[str, object]:
+async def await_transcription(work: Callable[[], Result], metrics: dict[str, object], lease: RequestLease) -> Result:
+    submitted = time.perf_counter()
+
+    def run() -> Result:
+        started = time.perf_counter()
+        metrics["worker_queue_seconds"] = round(started - submitted, 6)
+        try:
+            return work()
+        finally:
+            metrics["worker_seconds"] = round(time.perf_counter() - started, 6)
+            lease.worker_finished()
+
+    lease.worker_started()
+    task = asyncio.create_task(run_in_threadpool(run))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        completion = asyncio.gather(task, return_exceptions=True)
+        while not completion.done():
+            try:
+                await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                continue
+        raise
+    finally:
+        elapsed = time.perf_counter() - submitted
+        metrics["worker_await_seconds"] = round(elapsed, 6)
+        if "worker_seconds" in metrics:
+            resume = elapsed - cast(float, metrics["worker_queue_seconds"]) - cast(float, metrics["worker_seconds"])
+            metrics["worker_resume_seconds"] = round(max(0.0, resume), 6)
+
+
+async def transcribe_request(request: Request) -> JSONResponse | PlainTextResponse | dict[str, object]:
     metrics = cast(dict[str, object], request.state.metrics)
-    metrics.update(metrics_version=3, ffmpeg_runs=0)
+    lease = cast(RequestLease, request.state.lease)
+    metrics.update(metrics_version=5, ffmpeg_runs=0)
     try:
         async with upload_form(request) as form:
             file = form.get("file")
@@ -297,8 +373,8 @@ async def transcribe_request(
             file = cast(UploadFile, file)
             language = form.get("language") or "unknown"
             metrics["before_handler_seconds"] = round(time.perf_counter() - cast(float, request.state.started), 6)
-            task = asyncio.create_task(
-                run_in_threadpool(
+            result = await await_transcription(
+                partial(
                     transcribe_audio,
                     metrics,
                     partial(decode_pcm, file, metrics),
@@ -309,15 +385,14 @@ async def transcribe_request(
                         words="word" in granularities,
                         metrics=metrics,
                         measure_stage=measure_stage,
-                        background_reserved=background_reserved,
+                        lease=lease,
                     ),
-                )
+                ),
+                metrics,
+                lease,
             )
-            try:
-                result = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await asyncio.gather(task, return_exceptions=True)
-                raise
+            cleanup_started = time.perf_counter()
+        metrics["upload_cleanup_seconds"] = round(time.perf_counter() - cleanup_started, 6)
     except MultiPartException, KeyError:
         return error(request, 400, "Invalid multipart form")
     except UploadTooLargeError:
@@ -332,7 +407,10 @@ async def transcribe_request(
         )
         return error(request, 400, message)
 
-    return format_result(result, response_format, granularities, language)
+    format_started = time.perf_counter()
+    response = format_result(result, response_format, granularities, language)
+    metrics["response_format_seconds"] = round(time.perf_counter() - format_started, 6)
+    return response
 
 
 def format_result(

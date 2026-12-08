@@ -144,6 +144,12 @@ def _validate(args: AuditArgs) -> None:
         raise ValueError("endpoint/model require --semantic")
 
 
+def _write_report(run: Path, report: dict[str, object]) -> None:
+    temporary = run / "audit.json.tmp"
+    temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(run / "audit.json")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
     args.output = args.output.resolve()
@@ -152,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     temporary = run / "temporary"
     temporary.mkdir()
     report: dict[str, object] = {
-        "state": "failed",
+        "state": "incomplete",
         "run": str(run),
         "scope": list(args.roots),
         "semantic": args.semantic,
@@ -169,6 +175,12 @@ def main(argv: list[str] | None = None) -> int:
             "cache": "native endpoint/model/request-shape/preprocessing/content identity",
         },
     }
+    _write_report(run, report)
+    pointer = run / "latest"
+    pointer.symlink_to(run / "audit.json")
+    pointer.replace(args.output / "audit.json")
+    print(f"clone audit run: {run}", file=sys.stderr)
+    report["state"] = "failed"
     try:
         _validate(args)
         report["endpoint"] = args.endpoint
@@ -193,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         report["errors"] = [str(error).replace(key, "[redacted]") if key else str(error)]
     finally:
         shutil.rmtree(temporary)
-    (args.output / "audit.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    _write_report(run, report)
     print(f"clone audit {report['state']}", file=sys.stderr)
     return 0 if report["state"] == "complete" else 1
 

@@ -6,6 +6,8 @@ import tempfile
 from pathlib import Path
 from venv import EnvBuilder
 
+MODULE_CHECK = "import importlib.util, sys; sys.exit(not all(importlib.util.find_spec(m) for m in ('gigaam_service.app', 'gigaam_service.audio_io', 'gigaam_service.config', 'gigaam_service.gigaam_adapter', 'gigaam_service.transcription')))"
+
 
 def _run(command: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     subprocess.run(command, cwd=cwd, env=env, check=True)
@@ -34,7 +36,7 @@ def main() -> int:
             [
                 str(venv_python),
                 "-c",
-                "import importlib.util; assert all(importlib.util.find_spec(m) for m in ('gigaam_service.app', 'gigaam_service.audio_io', 'gigaam_service.config', 'gigaam_service.gigaam_adapter', 'gigaam_service.transcription'))",
+                MODULE_CHECK,
             ],
             cwd=smoke_dir,
             env=smoke_env,

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+import torch
 
 from gigaam_service.transcription import Stage
 
@@ -60,17 +61,15 @@ def test_stitches_speech_across_window_edge(service: object, monkeypatch: pytest
     engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad_asset_paths=())
     module = types
     monkeypatch.setattr(module, "_load_vad_from_assets", lambda *_args, **_kwargs: object(), raising=False)
-    monkeypatch.setattr(
-        module, "_segment_audio_file", lambda *_args, **_kwargs: (None, next(boundaries)), raising=False
-    )
+    monkeypatch.setattr(adapter, "_vad_boundaries", lambda *_args: next(boundaries))
 
     def decode(*args: object) -> dict[str, object]:
-        pcm = cast(bytes, args[2])
+        pcm = cast(torch.Tensor, args[2])
         start = cast(int, args[3])
         _, metrics, _, interactive = cast(tuple[bool, dict[str, object], Stage | None, bool], args[4])
         assert interactive
         metrics["inference_seconds"] = cast(float, metrics.get("inference_seconds", 0)) + 1
-        return {"text": str(start), "start": start, "end": start + len(pcm) / 2}
+        return {"text": str(start), "start": start, "end": start + pcm.numel()}
 
     monkeypatch.setattr(adapter, "_decode", decode)
     result = adapter.transcribe(cast(adapter.Model, engine), adapter.InferenceGate(), io.BytesIO(b"\0\0" * 120), 120)
@@ -98,11 +97,7 @@ def test_vad_path_uses_request_priority(
     engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad_asset_paths=())
     monkeypatch.setattr(types, "_load_vad_from_assets", lambda *_args, **_kwargs: object(), raising=False)
 
-    def segment(*_args: object, **kwargs: object) -> tuple[None, list[tuple[float, float]]]:
-        assert kwargs["strict_limit_duration"] == adapter.SCHEDULING.segment_seconds
-        return None, [(0, samples / 10)]
-
-    monkeypatch.setattr(types, "_segment_audio_file", segment, raising=False)
+    monkeypatch.setattr(adapter, "_vad_boundaries", lambda *_args: [(0, samples / 10)])
 
     def decode(*args: object) -> dict[str, object]:
         _, metrics, _, priority = cast(tuple[bool, dict[str, object], Stage | None, bool], args[4])
@@ -156,11 +151,21 @@ def test_reserved_short_audio_remains_background(service: object, monkeypatch: p
         return {"text": "ok"}
 
     monkeypatch.setattr(adapter, "_decode", decode)
-    with gate.job(required=True):
-        result = adapter.transcribe(
-            cast(adapter.Model, None), gate, io.BytesIO(b"\0\0" * 30), 30, background_reserved=True
-        )
+    lease = adapter.RequestLease(gate)
+    lease.reserve()
+    try:
+        result = adapter.transcribe(cast(adapter.Model, None), gate, io.BytesIO(b"\0\0" * 30), 30, lease=lease)
+    finally:
+        lease.close()
     assert result == [{"text": "ok"}]
+
+
+def test_lease_rejects_another_gate() -> None:
+    from gigaam_service import gigaam_adapter as adapter
+
+    lease = adapter.RequestLease(adapter.InferenceGate())
+    with pytest.raises(ValueError, match="different inference gate"):
+        adapter.transcribe(cast(adapter.Model, None), adapter.InferenceGate(), io.BytesIO(b""), 0, lease=lease)
 
 
 def test_short_pcm_is_decoded_once(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -170,15 +175,99 @@ def test_short_pcm_is_decoded_once(service: object, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
 
     def decode(*args: object) -> dict[str, object]:
-        pcm = cast(bytes, args[2])
+        pcm = cast(torch.Tensor, args[2])
         start = cast(int, args[3])
         words, metrics, _, interactive = cast(tuple[bool, dict[str, object], Stage | None, bool], args[4])
         assert interactive
         metrics["inference_seconds"] = 1
-        return {"text": "ok", "start": start, "words": words, "pcm": pcm}
+        return {"text": "ok", "start": start, "words": words, "pcm": pcm.tolist()}
 
     monkeypatch.setattr(adapter, "_decode", decode)
     result = adapter.transcribe(
         cast(adapter.Model, None), adapter.InferenceGate(), io.BytesIO(b"\0\0" * 30), 30, words=True
     )
-    assert result == [{"text": "ok", "start": 0, "words": True, "pcm": b"\0\0" * 30}]
+    assert result == [{"text": "ok", "start": 0, "words": True, "pcm": [0.0] * 30}]
+
+
+def test_timing_stages_cover_gate_load_and_segmentation(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gigaam_service import gigaam_adapter as adapter
+
+    assert service is not None
+    monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
+    active: list[str] = []
+    stages: list[str] = []
+
+    @contextmanager
+    def measure(_metrics: dict[str, object], name: str) -> Iterator[None]:
+        active.append(name)
+        stages.append(name)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    class Gate(adapter.InferenceGate):
+        @contextmanager
+        def hold(self, *, interactive: bool = False) -> Iterator[None]:
+            assert active[-1] in {"vad_load_gate_wait", "vad_segment_gate_wait", "asr_gate_wait"}
+            with super().hold(interactive=interactive):
+                yield
+
+    def speech_probs(_waveform: object, _batch_size: int) -> torch.Tensor:
+        assert active == ["vad_segment_audio", "vad_neural_network"]
+        return torch.zeros(1)
+
+    def load(*_args: object, **_kwargs: object) -> object:
+        assert active == ["vad_load"]
+        return SimpleNamespace(step_sec=1.0, speech_probs=speech_probs)
+
+    monkeypatch.setattr(types, "_load_vad_from_assets", load, raising=False)
+    monkeypatch.setattr(types, "speech_timestamps", lambda *_args: [(0.2, 1.8)], raising=False)
+    monkeypatch.setattr(types, "_min_prob_cuts", lambda *_args: [], raising=False)
+    tokenizer = SimpleNamespace(model=SimpleNamespace(encode=lambda _text: [1]))
+    network = SimpleNamespace(
+        _device="cpu",
+        heads={"e2e": object()},
+        decodings={"e2e": SimpleNamespace(tokenizer=tokenizer)},
+        forward=lambda waveform, lengths: (waveform, lengths),
+        _decode_head=lambda *_args: [("ok", None)],
+    )
+    engine = cast(adapter.Model, SimpleNamespace(model=network, _longform_vad_asset_paths=()))
+    metrics: dict[str, object] = {}
+    adapter.transcribe(engine, Gate(), io.BytesIO(b"\0\0" * 31), 31, metrics=metrics, measure_stage=measure)
+    assert stages == [
+        "vad_load_gate_wait",
+        "vad_load",
+        "vad_pcm_to_tensor",
+        "vad_segment_gate_wait",
+        "vad_segment_audio",
+        "vad_neural_network",
+        "vad_boundaries",
+        "asr_gate_wait",
+        "encoder",
+        "rnnt_decoder",
+    ]
+    assert metrics["asr_audio_seconds"] == 2
+    stages.clear()
+    adapter.transcribe(engine, Gate(), io.BytesIO(b"\0\0" * 31), 31, metrics={}, measure_stage=measure)
+    assert "vad_load" not in stages
+
+
+def test_vad_boundaries_merge_pad_and_split(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gigaam_service import gigaam_adapter as adapter
+
+    assert service is not None
+    monkeypatch.setattr(adapter, "SCHEDULING", replace(adapter.SCHEDULING, segment_seconds=30))
+    calls: list[tuple[float, float]] = []
+
+    def cuts(start: float, end: float, *_args: object) -> list[float]:
+        calls.append((start, end))
+        return [20.0] if start == 0.0 else []
+
+    vad = SimpleNamespace(step_sec=0.04, speech_probs=lambda *_args, **_kwargs: torch.zeros(1000))
+    module = SimpleNamespace(speech_timestamps=lambda *_args: [(0.0, 35.0), (35.5, 40.0)], _min_prob_cuts=cuts)
+    result = adapter._vad_boundaries(
+        cast(adapter.ModelModule, module), cast(adapter.Vad, vad), torch.zeros(45 * adapter.AUDIO.sample_rate), {}, None
+    )
+    assert calls == [(0.0, 35.0), (35.5, 40.0)]
+    assert result == [(0.0, 20.0), (20.0, 40.2)]
