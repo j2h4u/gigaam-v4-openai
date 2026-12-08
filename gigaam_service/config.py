@@ -1,6 +1,43 @@
 """Shared runtime policy for the HTTP service and its audio adapters."""
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def physical_cpus(cpus: set[int]) -> int:
+    try:
+        siblings = {
+            (Path("/sys/devices/system/cpu") / f"cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+            for cpu in cpus
+        }
+        return len(siblings) if all(siblings) else len(cpus)
+    except OSError:
+        return len(cpus)
+
+
+def cpu_quota() -> int | None:
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota == "max":
+            return None
+        amount, duration = int(quota), int(period)
+        if amount <= 0 or duration <= 0:
+            return None
+        return (amount + duration - 1) // duration
+    except OSError, ValueError:
+        return None
+
+
+def torch_cpu_threads() -> int:
+    cpus: set[int]
+    try:
+        cpus = os.sched_getaffinity(0)
+    except AttributeError, OSError:
+        cpus = set()
+    available = physical_cpus(cpus) if cpus else (os.process_cpu_count() or 1)
+    quota = cpu_quota()
+    return max(1, min(available, quota)) if quota is not None else max(1, available)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +94,7 @@ class ModelConfig:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeConfig:
-    torch_threads: int = 4
+    torch_threads: int = field(default_factory=torch_cpu_threads)
     request_log_path: str = "/state/requests.jsonl"
     request_log_max_bytes: int = 20 * 1024**2
     request_log_backups: int = 4

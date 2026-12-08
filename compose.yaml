@@ -18,7 +18,6 @@ services:
     security_opt: [no-new-privileges:true]
     mem_limit: 4g
     memswap_limit: 4g
-    cpus: 4
     logging:
       driver: json-file
       options:
