@@ -98,7 +98,7 @@ def test_optional_form_variations_are_ignored_and_logged(
     assert response.json() == {"text": "hello world"}
     request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
     assert request["request_id"] == response.headers["X-Request-ID"]
-    assert request["metrics_version"] == 7
+    assert request["metrics_version"] == 8
     assert cast(float, request["worker_await_seconds"]) == pytest.approx(
         sum(cast(float, request[name]) for name in ("worker_queue_seconds", "worker_seconds", "worker_resume_seconds")),
         abs=0.000003,
@@ -467,11 +467,15 @@ def non_dictation_uploads(tmp_path: Path) -> list[tuple[str, bytes]]:
 
 
 def test_non_dictation_formats_run_in_background_slot(
-    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    service: tuple[types.ModuleType, Client],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from gigaam_service.config import SCHEDULING
 
     app, client = service
+    monkeypatch.setattr(logging.getLogger("gigaam.requests"), "propagate", True)
     gate = inference_gate(client)
     priorities = record_priority(monkeypatch, app)
     for name, content in non_dictation_uploads(tmp_path):
@@ -481,9 +485,37 @@ def test_non_dictation_formats_run_in_background_slot(
         assert busy.headers["retry-after"] == str(SCHEDULING.retry_after_seconds)
         assert "background" in busy.json()["error"]["message"]
         assert post_audio(client, name, content).status_code == 200, name
+        request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
+        assert request["audio_path"] == "pyav_pcm"
+        assert request["pyav_runs"] == 1
     assert priorities == [False, False, False]
     with gate.job():
         pass
+
+
+def test_truncated_flac_returns_sanitized_decode_error(
+    service: tuple[types.ModuleType, Client],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, client = service
+    monkeypatch.setattr(app, "recognize", lambda *_args: pytest.fail("recognized incomplete audio"))
+    monkeypatch.setattr(logging.getLogger("gigaam.requests"), "propagate", True)
+    path = encode_tone(tmp_path / "tone.flac", duration=4)
+    content = path.read_bytes()
+    response = post_audio(client, "private.flac", content[: len(content) * 2 // 3])
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "Unable to decode audio"
+    request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
+    assert request["metrics_version"] == 8
+    assert request["pyav_runs"] == 1
+    assert request["decoder_error_stage"] == "decode"
+    assert isinstance(request["decoder_error_class"], str)
+    assert request["decoder_error_errno"] is None or isinstance(request["decoder_error_errno"], int)
+    assert "private.flac" not in json.dumps(request)
+    assert "ffmpeg_runs" not in request
 
 
 @pytest.mark.parametrize(("frames", "interactive"), [(16000, True), (16001, False)])

@@ -1,4 +1,3 @@
-import asyncio
 import os
 import shutil
 import tempfile
@@ -11,6 +10,9 @@ from dataclasses import dataclass
 from typing import BinaryIO, cast
 
 import anyio
+import av
+from av.container import InputContainer
+from av.error import FFmpegError
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -30,12 +32,6 @@ class UploadStorageError(Exception):
 
 class AudioDecodeError(Exception):
     pass
-
-
-@dataclass(frozen=True, slots=True)
-class UploadDescriptor:
-    fd: int
-    memory_reserved: bool
 
 
 def in_memory(file: object) -> bool:
@@ -150,51 +146,6 @@ async def close_upload(parser: UploadParser | None, reserved_slot: threading.Bou
                     stack.push_async_callback(upload.close)
 
 
-def prepare_fd(file: BinaryIO, memory_slots: threading.BoundedSemaphore) -> UploadDescriptor:
-    memory_reserved = False
-    try:
-        with ExitStack() as stack:
-            if in_memory(file) and (
-                getattr(file, "memory_reserved", False) or (memory_reserved := memory_slots.acquire(blocking=False))
-            ):
-                if memory_reserved:
-                    stack.callback(memory_slots.release)
-                memory_fd = os.memfd_create("gigaam-upload", os.MFD_CLOEXEC)
-                stack.callback(os.close, memory_fd)
-                while chunk := file.read(AUDIO.copy_chunk_bytes):
-                    view = memoryview(chunk)
-                    while view:
-                        view = view[os.write(memory_fd, view) :]
-                os.lseek(memory_fd, 0, os.SEEK_SET)
-            else:
-                memory_fd = os.open(f"/proc/self/fd/{file.fileno()}", os.O_RDONLY | os.O_CLOEXEC)
-                stack.callback(os.close, memory_fd)
-            stack.pop_all()
-    except OSError as exc:
-        raise UploadStorageError from exc
-    return UploadDescriptor(memory_fd, memory_reserved)
-
-
-def read_ffmpeg(runner: asyncio.Runner, process: asyncio.subprocess.Process) -> Iterator[bytes]:
-    stdout = cast(asyncio.StreamReader, process.stdout)
-    while True:
-        try:
-            chunk = runner.run(
-                asyncio.wait_for(stdout.read(AUDIO.decoder_chunk_bytes), timeout=AUDIO.decoder_read_timeout_seconds)
-            )
-        except TimeoutError as exc:
-            raise AudioDecodeError("Audio decoder timed out") from exc
-        if not chunk:
-            try:
-                exit_code = runner.run(asyncio.wait_for(process.wait(), timeout=AUDIO.decoder_exit_timeout_seconds))
-            except TimeoutError as exc:
-                raise AudioDecodeError("Audio decoder timed out") from exc
-            if exit_code:
-                raise AudioDecodeError
-            break
-        yield chunk
-
-
 @dataclass(frozen=True, slots=True)
 class WavPCM:
     file: BinaryIO
@@ -242,13 +193,6 @@ def direct_wav(file: BinaryIO, metrics: dict[str, object]) -> WavPCM | None:
     return WavPCM(file, start, declared)
 
 
-def close_descriptor(descriptor: UploadDescriptor, memory_slots: threading.BoundedSemaphore) -> None:
-    with ExitStack() as stack:
-        if descriptor.memory_reserved:
-            stack.callback(memory_slots.release)
-        stack.callback(os.close, descriptor.fd)
-
-
 @contextmanager
 def open_pcm_spool(memory_limit: int) -> Iterator[DiskCheckedSpool]:
     with ExitStack() as stack:
@@ -273,71 +217,76 @@ def write_pcm(chunks: Iterable[bytes], spool: DiskCheckedSpool) -> int:
         if total_bytes == 0:
             raise AudioDurationError
         spool.seek(0)
+    except FFmpegError:
+        raise
     except OSError as exc:
         raise UploadStorageError from exc
     return total_bytes // AUDIO.pcm_sample_bytes
 
 
-def start_ffmpeg(runner: asyncio.Runner, fd: int) -> asyncio.subprocess.Process:
-    try:
-        return runner.run(
-            asyncio.create_subprocess_exec(
-                AUDIO.ffmpeg_path,
-                "-nostdin",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                AUDIO.formats,
-                "-i",
-                "/proc/self/fd/0",
-                "-map",
-                "0:a:0",
-                "-ac",
-                "1",
-                "-ar",
-                str(AUDIO.sample_rate),
-                "-f",
-                "s16le",
-                "-",
-                stdin=fd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-        )
-    except OSError as exc:
-        raise AudioDecodeError from exc
+def deny_external_io(_url: str, _flags: int, _options: dict[str, str]) -> BinaryIO:
+    raise PermissionError("External audio resources are disabled")
 
 
-def spool_ffmpeg_pcm(
-    file: BinaryIO, metrics: dict[str, object], stack: ExitStack, memory_slots: threading.BoundedSemaphore
-) -> PreparedPCM:
+def pcm_chunks(container: InputContainer, metrics: dict[str, object], started: float) -> Iterator[bytes]:
+    stream = container.streams.audio[0]
+    codec = stream.codec_context
+    metrics.update(
+        input_container=container.format.name,
+        input_codec=codec.name,
+        input_sample_rate=codec.sample_rate,
+        input_channels=codec.channels,
+    )
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO.sample_rate)
+    previous = None
+    for frame in container.decode(stream):
+        current = (frame.format.name, frame.layout.name, frame.sample_rate)
+        if previous is not None and current != previous:
+            yield from resampled_chunks(resampler.resample(None), metrics, started)
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO.sample_rate)
+        previous = current
+        yield from resampled_chunks(resampler.resample(frame), metrics, started)
+    if previous is not None:
+        yield from resampled_chunks(resampler.resample(None), metrics, started)
+
+
+def resampled_chunks(frames: list[av.AudioFrame], metrics: dict[str, object], started: float) -> Iterator[bytes]:
+    for frame in frames:
+        data = memoryview(frame.planes[0])[: frame.samples * AUDIO.pcm_sample_bytes]
+        for offset in range(0, len(data), AUDIO.decoder_chunk_bytes):
+            if "audio_first_pcm_seconds" not in metrics:
+                metrics["audio_first_pcm_seconds"] = round(time.perf_counter() - started, 6)
+            yield bytes(data[offset : offset + AUDIO.decoder_chunk_bytes])
+
+
+def spool_pyav_pcm(file: BinaryIO, metrics: dict[str, object], stack: ExitStack, started: float) -> PreparedPCM:
     memory_limit = AUDIO.memory_spool_bytes if in_memory(file) else AUDIO.disk_pcm_spool_bytes
-    descriptor = prepare_fd(file, memory_slots)
+    metrics["audio_path"] = "pyav_pcm"
+    metrics["pyav_runs"] = cast(int, metrics.get("pyav_runs", 0)) + 1
+    stage = "open"
     try:
-        with asyncio.Runner() as runner:
-            metrics["audio_path"] = "ffmpeg_pcm"
-            metrics["ffmpeg_runs"] = cast(int, metrics.get("ffmpeg_runs", 0)) + 1
-            process = start_ffmpeg(runner, descriptor.fd)
-            try:
-                spool = stack.enter_context(open_pcm_spool(memory_limit))
-                samples = write_pcm(read_ffmpeg(runner, process), spool)
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                runner.run(process.communicate())
-    finally:
-        close_descriptor(descriptor, memory_slots)
+        with av.open(
+            file,
+            mode="r",
+            container_options={"format_whitelist": AUDIO.formats, "protocol_whitelist": ""},
+            timeout=AUDIO.decoder_read_timeout_seconds,
+            io_open=deny_external_io,
+        ) as container:
+            if not container.streams.audio:
+                raise AudioDecodeError("Audio stream is missing")
+            stage = "decode"
+            spool = stack.enter_context(open_pcm_spool(memory_limit))
+            samples = write_pcm(pcm_chunks(container, metrics, started), spool)
+    except FFmpegError as exc:
+        metrics.update(decoder_error_stage=stage, decoder_error_errno=exc.errno, decoder_error_class=type(exc).__name__)
+        raise AudioDecodeError from exc
     metrics["pcm_storage"] = storage_kind(spool)
     metrics["pcm_source"] = "decoded"
     return PreparedPCM(spool, samples, native_wav=False)
 
 
 @contextmanager
-def decode_pcm(
-    upload: UploadFile, metrics: dict[str, object], memory_slots: threading.BoundedSemaphore
-) -> Iterator[PreparedPCM]:
+def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[PreparedPCM]:
     started = time.perf_counter()
     file = upload.file
     metrics["upload_storage"] = storage_kind(file)
@@ -353,7 +302,7 @@ def decode_pcm(
     file.seek(0)
     with ExitStack() as stack:
         try:
-            prepared = spool_ffmpeg_pcm(file, metrics, stack, memory_slots)
+            prepared = spool_pyav_pcm(file, metrics, stack, started)
         finally:
             metrics["audio_decode_seconds"] = round(time.perf_counter() - started, 6)
         yield prepared

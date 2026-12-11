@@ -22,6 +22,7 @@ NOT_CREATED = "Could not create isolated smoke container"
         ("", '{"text":""}', True, (1, NO_WORD)),
         ("", '{"text":"hello","other":"docker"}', True, (1, NO_WORD)),
         ("", "not json docker", True, (1, NO_WORD)),
+        ("flac_bad", '{"text":"Docker"}', True, (1, NO_WORD)),
         ("create_lost", '{"text":"Docker"}', True, (1, NOT_CREATED)),
         ("create_external", '{"text":"Docker"}', False, (1, "Smoke container is not owned by this attempt")),
         ("unreachable", '{"text":"Docker"}', False, (1, "Could not verify smoke container ownership")),
@@ -62,7 +63,7 @@ elif kind == 'inspect':
         time.sleep(2)
     print('running healthy')
 elif kind == 'exec':
-    print(os.environ['RESPONSE'])
+    print('{"text":""}' if failure == 'flac_bad' and args[-1] == 'flac' else os.environ['RESPONSE'])
 elif kind == 'rm' and failure == 'rm':
     sys.exit(1)
 """,
@@ -107,3 +108,5 @@ elif kind == 'rm' and failure == 'rm':
         assert ["image", "rm", "image-id"] in commands
     if failure == "late":
         assert not any(command[0] == "exec" for command in commands)
+    if (failure == "" and expected == 0) or failure in ("rm", "flac_bad"):
+        assert [command[-1] for command in commands if command[0] == "exec"] == ["wav", "flac"]
