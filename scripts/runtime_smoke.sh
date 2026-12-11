@@ -40,7 +40,7 @@ cleanup() {
             if (( status != 0 )); then
                 timeout --kill-after=5s 20s docker logs --tail 80 "$id" >&2 || printf 'Could not read smoke logs\n' >&2
             fi
-            timeout --kill-after=5s 30s docker rm -f "$id" >/dev/null || status=1
+            timeout --kill-after=5s 180s docker rm -f "$id" >/dev/null || status=1
         else
             timeout --kill-after=5s 30s docker image rm "$id" >/dev/null || status=1
         fi
@@ -77,16 +77,22 @@ timeout --kill-after=5s 30s docker create --label "smoke.owner=$token" --name "$
 timeout --kill-after=5s 30s docker start "$name" >/dev/null || die "Could not start smoke container"
 wait_until_healthy
 
-declare response
-response=$(timeout --kill-after=5s 45s docker exec -i "$name" bash -o pipefail -s <<'SMOKE'
+declare response format
+for format in wav flac; do
+response=$(timeout --kill-after=5s 150s docker exec -i "$name" bash -o pipefail -s -- "$format" <<'SMOKE'
     set -u
-    wav=$(mktemp --suffix=.wav) || exit
-    trap 'rm -f -- "$wav"' EXIT
-    ffmpeg -v error -y -f lavfi -i "flite=text=Docker compose is ready:voice=slt" -ar 16000 "$wav" || exit
-    curl --fail-with-body --silent --show-error --max-time 30 -H "Authorization: Bearer $API_KEY" \
-        -F model=gigaam-v4 -F "file=@$wav;filename=smoke.wav" http://127.0.0.1:8000/v1/audio/transcriptions
+    audio=$(mktemp --suffix=".$1") || exit
+    trap 'rm -f -- "$audio"' EXIT
+    if [[ "$1" == flac ]]; then
+        ffmpeg -v error -y -f lavfi -i "flite=text=Docker compose is ready:voice=slt" -af 'apad=whole_dur=31' -ar 16000 -ac 1 "$audio" || exit
+    else
+        ffmpeg -v error -y -f lavfi -i "flite=text=Docker compose is ready:voice=slt" -ar 16000 -ac 1 -c:a pcm_s16le "$audio" || exit
+    fi
+    curl --fail-with-body --silent --show-error --max-time 120 -H "Authorization: Bearer $API_KEY" \
+        -F model=gigaam-v4 -F "file=@$audio;filename=smoke.$1" http://127.0.0.1:8000/v1/audio/transcriptions
 SMOKE
-) || die "Transcription smoke request failed"
+) || die "Transcription smoke request failed: $format"
 python3 -c 'import json, sys; data = json.load(sys.stdin); text = data.get("text") if isinstance(data, dict) else None; sys.exit(not isinstance(text, str) or "docker" not in text.lower())' <<< "$response" ||
-    die "Transcription response did not contain the expected word in text"
+    die "Transcription response did not contain the expected word in text: $format"
+done
 printf 'Container health and transcription passed\n'

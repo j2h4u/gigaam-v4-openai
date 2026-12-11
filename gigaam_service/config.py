@@ -55,11 +55,8 @@ class AudioConfig:
     multipart_max_files: int = 1
     multipart_max_fields: int = 16
     multipart_max_field_bytes: int = 64 * 1024
-    copy_chunk_bytes: int = 1024**2
     decoder_chunk_bytes: int = 64 * 1024
     decoder_read_timeout_seconds: int = 120
-    decoder_exit_timeout_seconds: int = 5
-    ffmpeg_path: str = "/usr/bin/ffmpeg"
     formats: str = "wav,flac,mp3,mov,mp4,m4a,ogg,matroska,webm,mpeg,mpegts,aac,amr,ac3,ape,wv,aiff"
 
     @property

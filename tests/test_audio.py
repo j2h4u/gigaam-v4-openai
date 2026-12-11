@@ -1,5 +1,4 @@
 import io
-import os
 import tempfile
 import threading
 import wave
@@ -11,6 +10,8 @@ from types import SimpleNamespace
 from typing import BinaryIO, cast
 
 import pytest
+from av.error import FFmpegError, InvalidDataError
+from av.error import TimeoutError as AVTimeoutError
 from starlette.datastructures import UploadFile
 
 from conftest import encode_tone
@@ -34,7 +35,7 @@ def test_direct_pcm_and_truncated_wav() -> None:
     data = b"\x01\x00" * 100
     metrics: dict[str, object] = {}
     upload = UploadFile(file=io.BytesIO(wav_bytes(data)))
-    with audio_io.decode_pcm(upload, metrics, memory_slots()) as source:
+    with audio_io.decode_pcm(upload, metrics) as source:
         assert isinstance(source, PreparedPCM)
         assert source.samples == 100
         assert source.native_wav is True
@@ -43,7 +44,7 @@ def test_direct_pcm_and_truncated_wav() -> None:
         assert source.pcm.read(2) == data[4:6]
     assert metrics["audio_path"] == "direct_pcm"
     upload = UploadFile(file=io.BytesIO(wav_bytes(data)[:-1]))
-    with pytest.raises(audio_io.AudioDecodeError), audio_io.decode_pcm(upload, {}, memory_slots()):
+    with pytest.raises(audio_io.AudioDecodeError), audio_io.decode_pcm(upload, {}):
         pytest.fail("Truncated WAV reached recognition")
 
 
@@ -63,12 +64,10 @@ def transcribe_upload(content: bytes, metrics: dict[str, object]) -> transcripti
     with tempfile.TemporaryFile() as file:
         file.write(content)
         upload = UploadFile(file=cast(BinaryIO, file))
-        return transcription.transcribe_audio(
-            metrics, lambda: audio_io.decode_pcm(upload, metrics, memory_slots()), recognize
-        )
+        return transcription.transcribe_audio(metrics, lambda: audio_io.decode_pcm(upload, metrics), recognize)
 
 
-STREAMED_HEADERS = [(0xFFFFFFFF, 0xFFFFFFFF, "direct_pcm"), (0xFFFFFFFF, 0, "direct_pcm"), (0, 0, "ffmpeg_pcm")]
+STREAMED_HEADERS = [(0xFFFFFFFF, 0xFFFFFFFF, "direct_pcm"), (0xFFFFFFFF, 0, "direct_pcm"), (0, 0, "pyav_pcm")]
 
 
 @pytest.mark.parametrize(("riff", "declared", "path"), STREAMED_HEADERS)
@@ -85,7 +84,7 @@ def test_streamed_wav_uses_available_frames(riff: int, declared: int, path: str)
 def test_streamed_direct_wav_reads_upload_bytes(declared: int) -> None:
     data = bytes(range(200))
     upload = UploadFile(file=io.BytesIO(streamed_wav(data, 0xFFFFFFFF, declared)))
-    with audio_io.decode_pcm(upload, {}, memory_slots()) as prepared:
+    with audio_io.decode_pcm(upload, {}) as prepared:
         assert prepared.pcm.read() == data
         prepared.pcm.seek(4)
         assert prepared.pcm.read(2) == data[4:6]
@@ -191,14 +190,11 @@ def test_transcribe_audio_keeps_pcm_until_recognition_ends(
     assert metrics["audio_seconds"] == 1
 
 
-def test_ffmpeg_releases_memory_slot_before_recognition() -> None:
-    slots = threading.BoundedSemaphore(1)
+def test_pyav_records_decoded_storage() -> None:
     with tempfile.SpooledTemporaryFile(max_size=1024) as file:
         file.write(wav_bytes(b"\0\0" * 80, rate=8000))
         metrics: dict[str, object] = {}
-        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics, slots) as prepared:
-            assert slots.acquire(blocking=False)
-            slots.release()
+        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics) as prepared:
             assert "audio_decode_seconds" in metrics
             assert prepared.samples == 160
             assert prepared.native_wav is False
@@ -208,50 +204,36 @@ def test_ffmpeg_releases_memory_slot_before_recognition() -> None:
 
 
 @pytest.mark.parametrize("roll", [False, True])
-def test_ffmpeg_converts_non_native_wav_and_rejects_invalid_audio(roll: bool) -> None:
+def test_pyav_converts_non_native_wav_and_rejects_invalid_audio(roll: bool) -> None:
     with tempfile.SpooledTemporaryFile(max_size=1024) as file:
         file.write(wav_bytes(b"\0\0" * 80, rate=8000))
         if roll:
             file.rollover()
         metrics = {}
-        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics, memory_slots()) as prepared:
+        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics) as prepared:
             pcm = prepared.pcm.read()
         assert len(pcm) == 320
-        assert metrics["audio_path"] == "ffmpeg_pcm"
+        assert metrics["audio_path"] == "pyav_pcm"
         assert metrics["input_sample_rate"] == 8000
     with tempfile.SpooledTemporaryFile(max_size=1024) as file:
         file.write(b"not an audio file")
         with (
             pytest.raises(audio_io.AudioDecodeError),
-            audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), {}, memory_slots()),
+            audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), {}),
         ):
             pytest.fail("Invalid audio reached recognition")
 
 
-def test_odd_decoder_output_is_decode_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    decoder = tmp_path / "decoder"
-    decoder.write_text("#!/bin/sh\nprintf '\\000\\000\\000'\n")
-    decoder.chmod(0o755)
-    monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, ffmpeg_path=str(decoder)))
-    with tempfile.SpooledTemporaryFile(max_size=1024) as file:
-        file.write(b"not an audio file")
-        with (
-            pytest.raises(audio_io.AudioDecodeError, match="partial PCM sample"),
-            audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), {}, memory_slots()),
-        ):
-            pytest.fail("Partial PCM sample reached recognition")
-
-
 @pytest.mark.parametrize("extension", ["mp3", "ogg", "m4a"])
-def test_ffmpeg_decodes_common_compressed_formats(extension: str, tmp_path: Path) -> None:
+def test_pyav_decodes_common_compressed_formats(extension: str, tmp_path: Path) -> None:
     path = encode_tone(tmp_path / f"audio.{extension}")
     with path.open("rb") as file:
         metrics = {}
-        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics, memory_slots()) as prepared:
+        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics) as prepared:
             pcm = prepared.pcm.read()
     assert len(pcm) > 0
     assert len(pcm) % 2 == 0
-    assert metrics["audio_path"] == "ffmpeg_pcm"
+    assert metrics["audio_path"] == "pyav_pcm"
 
 
 def test_reserved_upload_stays_in_memory_when_slots_are_full() -> None:
@@ -261,10 +243,10 @@ def test_reserved_upload_stays_in_memory_when_slots_are_full() -> None:
         file.write(wav_bytes(b"\0\0" * 80, rate=8000))
         file.memory_reserved = True
         metrics: dict[str, object] = {}
-        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics, slots) as prepared:
+        with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics) as prepared:
             assert len(prepared.pcm.read()) == 320
         assert audio_io.in_memory(file)
-        assert metrics["audio_path"] == "ffmpeg_pcm"
+        assert metrics["audio_path"] == "pyav_pcm"
     slots.release()
 
 
@@ -325,16 +307,6 @@ def test_upload_cleanup_after_setup_and_close_failures(monkeypatch: pytest.Monke
     assert slots.acquire(blocking=False)
     slots.release()
 
-    def fail_close(_fd: int) -> None:
-        raise OSError("close")
-
-    assert slots.acquire(blocking=False)
-    monkeypatch.setattr(audio_io.os, "close", fail_close)
-    with pytest.raises(OSError, match="close"):
-        audio_io.close_descriptor(audio_io.UploadDescriptor(123, memory_reserved=True), slots)
-    assert slots.acquire(blocking=False)
-    slots.release()
-
 
 def test_multipart_end_and_header_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
@@ -363,38 +335,6 @@ def test_multipart_end_and_header_limits(monkeypatch: pytest.MonkeyPatch) -> Non
         asyncio.run(parse(body.replace(b'name="file"', b'name="' + b"a" * 128 + b'"')))
 
 
-@pytest.mark.parametrize("after_eof", [False, True])
-def test_ffmpeg_timeout_is_decode_error(after_eof: bool) -> None:
-    import asyncio
-    import sys
-
-    async def create() -> asyncio.subprocess.Process:
-        code = "import os,time; " + ("os.close(1); " if after_eof else "") + "time.sleep(30)"
-        return await asyncio.create_subprocess_exec(sys.executable, "-c", code, stdout=asyncio.subprocess.PIPE)
-
-    with asyncio.Runner() as runner:
-        process = runner.run(create())
-        try:
-            from unittest.mock import patch
-
-            if after_eof:
-                stdout = cast(asyncio.StreamReader, process.stdout)
-                assert runner.run(asyncio.wait_for(stdout.read(), timeout=20)) == b""
-            with (
-                patch.object(
-                    audio_io,
-                    "AUDIO",
-                    replace(audio_io.AUDIO, decoder_read_timeout_seconds=1, decoder_exit_timeout_seconds=1),
-                ),
-                pytest.raises(audio_io.AudioDecodeError, match="timed out"),
-            ):
-                list(audio_io.read_ffmpeg(runner, process))
-        finally:
-            process.kill()
-            runner.run(process.communicate())
-        assert process.returncode is not None
-
-
 def test_upload_close_attempts_every_file() -> None:
     import asyncio
     from types import SimpleNamespace
@@ -419,39 +359,6 @@ def test_upload_close_attempts_every_file() -> None:
     with pytest.raises(OSError, match="close"):
         asyncio.run(audio_io.close_upload(parser, slots))
     assert closed == ["two", "one"]
-    assert slots.acquire(blocking=False)
-    slots.release()
-
-
-def test_prepare_fd_releases_slot_on_early_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    slots = threading.BoundedSemaphore(1)
-
-    def fail(*_args: object) -> int:
-        raise OSError("memfd")
-
-    monkeypatch.setattr(audio_io.os, "memfd_create", fail)
-    with tempfile.SpooledTemporaryFile(max_size=1024) as file, pytest.raises(audio_io.UploadStorageError):
-        audio_io.prepare_fd(cast(BinaryIO, file), slots)
-    assert slots.acquire(blocking=False)
-    slots.release()
-
-
-@pytest.mark.parametrize("roll", [False, True])
-def test_prepare_fd_returns_one_descriptor(roll: bool) -> None:
-    slots = threading.BoundedSemaphore(1)
-    with tempfile.SpooledTemporaryFile(max_size=1024) as file:
-        file.write(b"audio")
-        if roll:
-            file.rollover()
-        file.seek(0)
-        descriptor = audio_io.prepare_fd(cast(BinaryIO, file), slots)
-        try:
-            assert descriptor.memory_reserved is not roll
-            assert os.read(descriptor.fd, 16) == b"audio"
-        finally:
-            audio_io.close_descriptor(descriptor, slots)
-    assert slots.acquire(blocking=False)
-    slots.release()
     assert slots.acquire(blocking=False)
     slots.release()
 
@@ -535,3 +442,171 @@ def test_malformed_multipart_is_rejected_by_starlette_parser(body: bytes) -> Non
     assert isinstance(raised.value.__cause__, MultipartParseError)
     assert slots.acquire(blocking=False)
     slots.release()
+
+
+def test_pyav_streams_upload_and_flushes_resampler() -> None:
+    class UploadStream(io.BytesIO):
+        def fileno(self) -> int:
+            pytest.fail("Decoder tried to access an upload descriptor")
+
+    upload = UploadStream(wav_bytes(b"\x01\x00" * 80, rate=8000))
+    metrics: dict[str, object] = {}
+    with audio_io.decode_pcm(UploadFile(file=upload), metrics) as prepared:
+        assert prepared.samples == 160
+        assert len(prepared.pcm.read()) == 320
+        assert not prepared.native_wav
+    assert not upload.closed
+    assert metrics["pyav_runs"] == 1
+    assert metrics["audio_path"] == "pyav_pcm"
+    assert metrics["pcm_source"] == "decoded"
+
+
+def generate_audio(*args: str) -> None:
+    import asyncio
+
+    async def run() -> None:
+        process = await asyncio.create_subprocess_exec("/usr/bin/ffmpeg", "-v", "error", *args)
+        assert await process.wait() == 0
+
+    asyncio.run(run())
+
+
+def test_pyav_rejects_truncated_flac(tmp_path: Path) -> None:
+    path = tmp_path / "tone.flac"
+    generate_audio("-f", "lavfi", "-i", "sine=frequency=440:duration=4", str(path))
+    data = path.read_bytes()
+    with audio_io.decode_pcm(UploadFile(file=io.BytesIO(data)), {}) as prepared:
+        assert prepared.samples == 64000
+    with (
+        pytest.raises(audio_io.AudioDecodeError),
+        audio_io.decode_pcm(UploadFile(file=io.BytesIO(data[: len(data) * 2 // 3])), {}),
+    ):
+        pytest.fail("Truncated FLAC reached recognition")
+
+
+def test_pyav_selects_first_audio_stream(tmp_path: Path) -> None:
+    path = tmp_path / "streams.mka"
+    generate_audio(
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=0.25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:duration=0.5",
+        "-map",
+        "0:a",
+        "-map",
+        "1:a",
+        "-c:a",
+        "flac",
+        str(path),
+    )
+    with (
+        path.open("rb") as file,
+        audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), {}) as prepared,
+    ):
+        assert prepared.samples == 4000
+
+
+def test_pyav_rejects_formats_outside_allowlist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = encode_tone(tmp_path / "tone.flac")
+    monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, formats="wav"))
+    with (
+        path.open("rb") as file,
+        pytest.raises(audio_io.AudioDecodeError),
+        audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), {}),
+    ):
+        pytest.fail("Disallowed format reached recognition")
+
+
+@pytest.mark.parametrize("error_type", [InvalidDataError, AVTimeoutError])
+def test_pyav_classifies_open_errors(monkeypatch: pytest.MonkeyPatch, error_type: type[FFmpegError]) -> None:
+    seen: dict[str, object] = {}
+
+    def fail_open(*_args: object, **kwargs: object) -> None:
+        seen.update(kwargs)
+        raise error_type(123, "decoder failed")
+
+    monkeypatch.setattr(audio_io.av, "open", fail_open)
+    metrics: dict[str, object] = {}
+    with (
+        pytest.raises(audio_io.AudioDecodeError),
+        audio_io.decode_pcm(UploadFile(file=io.BytesIO(b"not audio")), metrics),
+    ):
+        pytest.fail("Decoder error reached recognition")
+    assert seen["timeout"] == audio_io.AUDIO.decoder_read_timeout_seconds
+    assert seen["container_options"] == {"format_whitelist": audio_io.AUDIO.formats, "protocol_whitelist": ""}
+    assert seen["io_open"] is audio_io.deny_external_io
+    assert metrics["decoder_error_stage"] == "open"
+    assert metrics["decoder_error_errno"] == 123
+    assert metrics["decoder_error_class"] == error_type.__name__
+
+
+def test_pyav_rejects_nested_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "target.wav"
+    target.write_bytes(wav_bytes(b"\x01\x00" * 100, rate=8000))
+    playlist = f"ffconcat version 1.0\nfile '{target}'\n".encode()
+    monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, formats="concat"))
+    with (
+        pytest.raises(audio_io.AudioDecodeError),
+        audio_io.decode_pcm(UploadFile(file=io.BytesIO(playlist)), {}),
+    ):
+        pytest.fail("External file reached recognition")
+
+
+def test_pyav_closes_pcm_spool_when_decoding_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    spools: list[audio_io.DiskCheckedSpool] = []
+
+    def fail_write(_chunks: object, spool: audio_io.DiskCheckedSpool) -> int:
+        spools.append(spool)
+        raise InvalidDataError(123, "bad frame")
+
+    monkeypatch.setattr(audio_io, "write_pcm", fail_write)
+    upload = io.BytesIO(wav_bytes(b"\0\0" * 80, rate=8000))
+    metrics: dict[str, object] = {}
+    with pytest.raises(audio_io.AudioDecodeError), audio_io.decode_pcm(UploadFile(file=upload), metrics):
+        pytest.fail("Decoder error reached recognition")
+    assert len(spools) == 1 and spools[0].closed
+    assert not upload.closed
+    assert metrics["decoder_error_stage"] == "decode"
+    assert metrics["decoder_error_class"] == "InvalidDataError"
+
+
+def test_pyav_classifies_timeout_during_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    def timeout_chunks(*_args: object) -> Iterator[bytes]:
+        yield b"\0\0"
+        raise AVTimeoutError(110, "timed out")
+
+    monkeypatch.setattr(audio_io, "pcm_chunks", timeout_chunks)
+    upload = io.BytesIO(wav_bytes(b"\0\0" * 80, rate=8000))
+    metrics: dict[str, object] = {}
+    with pytest.raises(audio_io.AudioDecodeError), audio_io.decode_pcm(UploadFile(file=upload), metrics):
+        pytest.fail("Timed out audio reached recognition")
+    assert metrics["decoder_error_stage"] == "decode"
+    assert metrics["decoder_error_errno"] == 110
+    assert metrics["decoder_error_class"] == "TimeoutError"
+
+
+def test_pyav_resamples_mp3_when_sample_rate_changes(tmp_path: Path) -> None:
+    first = tmp_path / "first.mp3"
+    second = tmp_path / "second.mp3"
+    for path, rate in ((first, 44100), (second, 22050)):
+        generate_audio(
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.5",
+            "-ar",
+            str(rate),
+            "-write_xing",
+            "0",
+            "-id3v2_version",
+            "0",
+            str(path),
+        )
+    upload = io.BytesIO(first.read_bytes() + second.read_bytes())
+    with audio_io.decode_pcm(UploadFile(file=upload), {}) as prepared:
+        assert 16000 <= prepared.samples <= 19000
+        assert len(prepared.pcm.read()) == prepared.samples * 2

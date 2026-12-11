@@ -46,12 +46,12 @@ class Client:
         return self.request("POST", path, headers=headers, data=data, files=files)
 
 
-def encode_tone(path: Path) -> Path:
+def encode_tone(path: Path, duration: float = 0.1) -> Path:
     """Encode a short sine tone with the local FFmpeg; the extension selects the format."""
 
     async def generate() -> None:
         process = await asyncio.create_subprocess_exec(
-            "/usr/bin/ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.1", str(path)
+            "/usr/bin/ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}", str(path)
         )
         assert await process.wait() == 0
 

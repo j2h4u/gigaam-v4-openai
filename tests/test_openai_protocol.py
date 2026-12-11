@@ -87,12 +87,12 @@ def test_requested_timecodes(
 
 
 def test_records_metrics_for_a_minimal_request() -> None:
-    metrics: dict[str, object] = {"metrics_version": 7}
+    metrics: dict[str, object] = {"metrics_version": 8}
 
     record_form_metrics(metrics, FormData([("file", audio()), ("model", "whisper-1"), ("prompt", "")]), [])
 
     assert metrics == {
-        "metrics_version": 7,
+        "metrics_version": 8,
         "upload_bytes": 3,
         "ignored_options": {},
         "unknown_fields": {},

@@ -253,7 +253,7 @@ class AdmittedRecognition:
 
 async def transcribe_request(request: Request) -> JSONResponse | PlainTextResponse | dict[str, object]:
     metrics = cast(dict[str, object], request.state.metrics)
-    metrics.update(metrics_version=7, ffmpeg_runs=0)
+    metrics.update(metrics_version=8, pyav_runs=0)
     state = service_state(request)
     try:
         async with upload_form(request, state.memory_slots) as form:
@@ -272,7 +272,7 @@ async def transcribe_request(request: Request) -> JSONResponse | PlainTextRespon
                 state.engine, cast(RequestLease, request.state.lease), "word" in granularities, metrics
             )
             result = await await_transcription(
-                partial(transcribe_audio, metrics, partial(decode_pcm, file, metrics, state.memory_slots), recognition),
+                partial(transcribe_audio, metrics, partial(decode_pcm, file, metrics), recognition),
                 metrics,
                 state.transcription_workers,
             )
