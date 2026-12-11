@@ -141,17 +141,17 @@ class ReservationMachine(RuleBasedStateMachine):
         self.opened[lease].reserve()
         self.model_owner = lease
 
-    @rule(lease=leases, dictation=st.booleans(), native_wav=st.booleans())
-    def admit_request(self, lease: int, *, dictation: bool, native_wav: bool) -> None:
+    @rule(lease=leases, dictation=st.booleans())
+    def admit_request(self, lease: int, *, dictation: bool) -> None:
         samples = DICTATION_SAMPLES if dictation else DICTATION_SAMPLES + 1
-        if self.model_owner != lease and dictation and native_wav:
-            assert admit(self.opened[lease], samples, native_wav=native_wav) is True
+        if self.model_owner != lease and dictation:
+            assert admit(self.opened[lease], samples) is True
             return
         if self.model_owner not in {None, lease}:
             with pytest.raises(BackgroundBusyError):
-                admit(self.opened[lease], samples, native_wav=native_wav)
+                admit(self.opened[lease], samples)
             return
-        assert admit(self.opened[lease], samples, native_wav=native_wav) is False
+        assert admit(self.opened[lease], samples) is False
         self.model_owner = lease
 
     @rule(lease=leases)

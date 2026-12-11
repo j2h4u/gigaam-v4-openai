@@ -139,7 +139,7 @@ def test_records_ignored_and_unknown_values_in_full() -> None:
             "prompt": prompt,
             "temperature": "0.2",
             "chunking_strategy": "manual",
-            "timestamp_granularities": ["word", "char"],
+            "timestamp_granularities": ["char"],
         },
         "unknown_fields": {
             "attachment": {"filename": "hint.txt", "content_type": "text/plain", "size": 4},

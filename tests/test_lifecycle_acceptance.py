@@ -17,8 +17,8 @@ from gigaam_service.transcription import PreparedPCM
 
 
 def test_dictation_runs_between_long_model_steps(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
-    monkeypatch.setattr(scheduling, "AUDIO", replace(scheduling.AUDIO, sample_rate=1))
+    monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=16))
+    monkeypatch.setattr(scheduling, "AUDIO", replace(scheduling.AUDIO, sample_rate=16))
     monkeypatch.setattr(adapter, "SCHEDULING", replace(adapter.SCHEDULING, window_seconds=60))
     gate = scheduling.InferenceGate()
     short_queued = threading.Event()
@@ -52,19 +52,19 @@ def test_dictation_runs_between_long_model_steps(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(adapter, "_vad_boundaries", boundaries)
     monkeypatch.setattr(adapter, "_decode", decode)
 
-    def run(samples: int, *, native_wav: bool) -> None:
+    def run(samples: int) -> None:
         lease = scheduling.RequestLease(gate)
-        prepared = PreparedPCM(io.BytesIO(b"\0\0" * samples), samples, native_wav=native_wav)
+        prepared = PreparedPCM(io.BytesIO(b"\0\0" * samples), samples)
         try:
             AdmittedRecognition(cast(Model, engine), lease, False, {})(prepared)
         finally:
             lease.close()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        long = pool.submit(run, 600, native_wav=False)
+        long = pool.submit(run, scheduling.SCHEDULING.dictation_seconds * scheduling.AUDIO.sample_rate + 1)
         try:
             assert first_step.wait(5)
-            short = pool.submit(run, 1, native_wav=True)
+            short = pool.submit(run, adapter.AUDIO.min_samples)
             assert short_queued.wait(5)
         finally:
             release_step.set()

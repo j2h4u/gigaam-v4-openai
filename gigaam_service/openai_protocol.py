@@ -42,9 +42,9 @@ def _ignored_options(form: FormData, granularities: list[str]) -> dict[str, obje
     ignored = {
         name: _field_value(form, name) for name, defaults in OPTIONAL_DEFAULTS.items() if form.get(name) not in defaults
     }
-    supplied = _supplied_timecodes(form)
-    if len(supplied) != len(granularities):
-        ignored["timestamp_granularities"] = [_logged(value) for value in supplied]
+    dropped = [value for value in _supplied_timecodes(form) if value not in granularities]
+    if dropped:
+        ignored["timestamp_granularities"] = [_logged(value) for value in dropped]
     return ignored
 
 

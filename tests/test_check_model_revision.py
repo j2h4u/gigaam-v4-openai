@@ -110,3 +110,62 @@ def test_main_writes_pin_only_on_request(
     assert requested == ["ai-sage/GigaAM-v4"]
     assert checker.read_pin(config.read_text(encoding="utf-8")).revision == expected
     assert f"revision={UPSTREAM}\nshort_revision={UPSTREAM[:12]}\nchanged=true\n" in capsys.readouterr().out
+
+
+def test_recovers_missing_workflows_without_duplicates(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    gh = tmp_path / "gh"
+    gh.write_text(
+        """#!/usr/bin/env python3
+import os
+import pathlib
+import sys
+
+state = pathlib.Path(os.environ["FAKE_STATE"])
+args = sys.argv[1:]
+if args[:2] == ["pr", "view"]:
+    print(state.joinpath("pr").read_text())
+elif args[0] == "api":
+    workflow = args[2].split("/workflows/")[1].split("/")[0]
+    sha = state.joinpath("pr").read_text().split()[1]
+    assert f"head_sha={sha}" in args[2] and sha in args[-1]
+    if state.joinpath(workflow).exists():
+        print("1")
+elif args[:2] == ["workflow", "run"]:
+    workflow = args[2]
+    if workflow == "codeql.yml" and state.joinpath("fail").exists():
+        state.joinpath("fail").unlink()
+        sys.exit(1)
+    state.joinpath(workflow).touch()
+    with state.joinpath("dispatches").open("a") as log:
+        print(workflow, file=log)
+else:
+    sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    (tmp_path / "pr").write_text(f"OPEN {UPSTREAM}", encoding="utf-8")
+    (tmp_path / "fail").touch()
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "FAKE_STATE": str(tmp_path), "GH_REPO": "a/b"}
+    env["RECOVERY_SCRIPT"] = str(checker.CONFIG_PATH.parent.parent / "scripts" / "check_model_revision_ci.sh")
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/bin/bash", "-c", 'exec /bin/bash "$RECOVERY_SCRIPT" model-revision/test'],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert run().returncode != 0
+    assert run().returncode == 0
+    assert run().returncode == 0
+    assert (tmp_path / "dispatches").read_text(encoding="utf-8").splitlines() == ["ci.yml", "codeql.yml"]
+    (tmp_path / "pr").write_text(f"CLOSED {UPSTREAM}", encoding="utf-8")
+    (tmp_path / "ci.yml").unlink()
+    assert run().returncode == 0
+    assert (tmp_path / "dispatches").read_text(encoding="utf-8").splitlines() == ["ci.yml", "codeql.yml"]

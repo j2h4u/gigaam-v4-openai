@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Protocol, TypedDict, Unpack, cast, runtime_checkable
 
@@ -164,6 +165,15 @@ class DecodeOptions:
     metrics: dict[str, object]
     measure_stage: Stage
     interactive: bool
+    disconnected: threading.Event = field(default_factory=threading.Event)
+
+    def check_connected(self) -> None:
+        if self.disconnected.is_set():
+            raise RecognitionStoppedError
+
+
+class RecognitionStoppedError(Exception):
+    """The client disconnected before recognition finished."""
 
 
 def _decode(engine: Model, lock: InferenceHold, waveform: torch.Tensor, start: int, options: DecodeOptions) -> Segment:
@@ -171,9 +181,11 @@ def _decode(engine: Model, lock: InferenceHold, waveform: torch.Tensor, start: i
     lengths = torch.tensor([waveform.numel()])
     waveform = waveform.unsqueeze(0)
     with _measured_hold(lock, options, "asr_gate_wait"), torch.inference_mode():
+        options.check_connected()
         started = time.perf_counter()
         with measure_stage(metrics, "encoder"):
             encoded, encoded_lengths = engine.model.forward(waveform, lengths)
+        options.check_connected()
         with measure_stage(metrics, "rnnt_decoder"):
             text, word_items = engine.model._decode_head(
                 engine.model.heads["e2e"],
@@ -293,6 +305,7 @@ def transcribe(
 ) -> list[Segment]:
     """Transcribe a seekable PCM16 mono 16 kHz file at the options' priority; return global segment times."""
     metrics, measure_stage = options.metrics, options.measure_stage
+    options.check_connected()
     if samples <= SCHEDULING.direct_seconds * AUDIO.sample_rate:
         pcm_file.seek(0)
         result = [
@@ -315,11 +328,13 @@ def transcribe(
         _measured_hold(inference_gate, options, "vad_load_gate_wait"),
         torch.inference_mode(),
     ):
+        options.check_connected()
         vad = _longform_vad(engine, module, metrics, measure_stage)
 
     result: list[Segment] = []
     position = 0
     while position < samples:
+        options.check_connected()
         pcm_file.seek(position * AUDIO.pcm_sample_bytes)
         pcm = pcm_file.read(
             min((SCHEDULING.window_seconds * AUDIO.sample_rate), samples - position) * AUDIO.pcm_sample_bytes
@@ -333,9 +348,11 @@ def transcribe(
             torch.inference_mode(),
             measure_stage(metrics, "vad_segment_audio"),
         ):
+            options.check_connected()
             boundaries = _vad_boundaries(module, vad, waveform, metrics, measure_stage)
         advance = _window_advance(boundaries, window_samples, position + window_samples == samples)
         for start, end in boundaries:
+            options.check_connected()
             first = round(start * AUDIO.sample_rate)
             result.append(
                 _decode(

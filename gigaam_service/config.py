@@ -44,6 +44,7 @@ def torch_cpu_threads(sys_root: Path = Path("/sys")) -> int:
 @dataclass(frozen=True, slots=True)
 class AudioConfig:
     sample_rate: int = 16_000
+    min_samples: int = 320
     pcm_sample_bytes: int = 2
     max_body_bytes: int = 12 * 1024**3
     max_duration_seconds: int = 10 * 60 * 60

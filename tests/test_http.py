@@ -98,7 +98,7 @@ def test_optional_form_variations_are_ignored_and_logged(
     assert response.json() == {"text": "hello world"}
     request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
     assert request["request_id"] == response.headers["X-Request-ID"]
-    assert request["metrics_version"] == 8
+    assert request["metrics_version"] == 9
     assert cast(float, request["worker_await_seconds"]) == pytest.approx(
         sum(cast(float, request[name]) for name in ("worker_queue_seconds", "worker_seconds", "worker_resume_seconds")),
         abs=0.000003,
@@ -147,6 +147,30 @@ def test_optional_form_variations_are_ignored_and_logged(
     )
     assert response.status_code == 200
     assert response.json()["words"] == RESULT["segments"][0]["words"]
+    request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
+    assert cast(dict[str, object], request["ignored_options"])["timestamp_granularities"] == ["character"]
+
+
+def test_invalid_form_still_logs_prompt_and_unknown_upload(
+    service: tuple[types.ModuleType, Client], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, client = service
+    monkeypatch.setattr(logging.getLogger("gigaam.requests"), "propagate", True)
+    prompt = "Private prompt " * 50
+    response = client.post(
+        PATH,
+        headers=AUTH,
+        data={"model": "unsupported", "prompt": prompt},
+        files={"attachment": ("private.txt", b"hint", "text/plain")},
+    )
+    assert response.status_code == 400
+    request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
+    assert cast(dict[str, object], request["ignored_options"])["prompt"] == prompt
+    assert cast(dict[str, object], request["unknown_fields"])["attachment"] == {
+        "filename": "private.txt",
+        "content_type": "text/plain",
+        "size": 4,
+    }
 
 
 def test_reject_bad_request_and_length(service: tuple[types.ModuleType, Client]) -> None:
@@ -195,7 +219,7 @@ def test_response_formats_and_timestamps(
         ("UploadTooLargeError", 413, "Upload exceeds 12 GiB"),
         ("UploadStorageError", 507, "Insufficient upload storage"),
         ("AudioDecodeError", 400, "Unable to decode audio"),
-        ("AudioDurationError", 400, "Audio must be longer than 0 and at most 10 hours"),
+        ("AudioDurationError", 400, "Audio must be at least 20 ms and at most 10 hours"),
     ],
 )
 def test_transcription_errors(
@@ -214,6 +238,7 @@ def test_transcription_errors(
     response = post(client)
     assert response.status_code == status
     assert response.json()["error"]["message"] == message
+    assert response.json()["error"]["type"] == ("server_error" if status == 507 else "invalid_request_error")
 
 
 def test_internal_key_error_is_not_reported_as_bad_multipart(
@@ -242,6 +267,7 @@ def test_background_busy_returns_retry(
     monkeypatch.setattr(app, "transcribe_audio", fail)
     response = post(client)
     assert response.status_code == 429
+    assert response.json()["error"]["type"] == "rate_limit_error"
     assert response.headers["retry-after"] == "60"
     assert "retry" in response.json()["error"]["message"]
 
@@ -319,13 +345,13 @@ def test_cancellation_keeps_reservation_until_worker_finishes(
     audio = io.BytesIO()
     with wave.open(audio, "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        wav.writeframes(b"\0\0" * 160)
+        wav.writeframes(b"\0\0" * 320)
     audio.seek(0)
 
     def work(_engine: object, _gate: object, pcm: PCM, _samples: int, _options: object) -> list[Segment]:
         started.set()
         assert release.wait(timeout=5)
-        assert pcm.read() == b"\0\0" * 160
+        assert pcm.read() == b"\0\0" * 320
         return RESULT["segments"]
 
     monkeypatch.setattr(app, "recognize", work)
@@ -373,14 +399,13 @@ def test_cancellation_keeps_reservation_until_worker_finishes(
 
 
 @pytest.mark.parametrize(
-    ("extra_seconds", "native_wav", "interactive"),
-    [(0, True, True), (1, True, False), (0, False, False)],
+    ("extra_seconds", "interactive"),
+    [(0, True), (1, False)],
 )
 def test_admission_sets_recognition_priority(
     service: tuple[types.ModuleType, Client],
     monkeypatch: pytest.MonkeyPatch,
     extra_seconds: int,
-    native_wav: bool,
     interactive: bool,
 ) -> None:
     from gigaam_service.config import AUDIO, SCHEDULING
@@ -398,7 +423,7 @@ def test_admission_sets_recognition_priority(
     samples = (SCHEDULING.dictation_seconds + extra_seconds) * AUDIO.sample_rate
     lease = RequestLease(gate)
     try:
-        assert AdmittedRecognition(ENGINE, lease, False, {})(PreparedPCM(io.BytesIO(), samples, native_wav)) == []
+        assert AdmittedRecognition(ENGINE, lease, False, {})(PreparedPCM(io.BytesIO(), samples)) == []
         assert calls == [(gate, interactive)]
         assert lease.reserved is not interactive
     finally:
@@ -416,7 +441,7 @@ def test_busy_admission_skips_recognition(
     lease = RequestLease(gate)
     recognize = AdmittedRecognition(ENGINE, lease, False, {})
     with gate.job(), pytest.raises(BackgroundBusyError):
-        recognize(PreparedPCM(io.BytesIO(), 1, native_wav=False))
+        recognize(PreparedPCM(io.BytesIO(), 1200 * 16000 + 1))
     lease.close()
     with gate.job():
         pass
@@ -466,31 +491,40 @@ def non_dictation_uploads(tmp_path: Path) -> list[tuple[str, bytes]]:
     ]
 
 
-def test_non_dictation_formats_run_in_background_slot(
+def test_short_converted_formats_run_while_background_busy(
     service: tuple[types.ModuleType, Client],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from gigaam_service.config import SCHEDULING
-
     app, client = service
     monkeypatch.setattr(logging.getLogger("gigaam.requests"), "propagate", True)
-    gate = inference_gate(client)
     priorities = record_priority(monkeypatch, app)
     for name, content in non_dictation_uploads(tmp_path):
-        with gate.job():
-            busy = post_audio(client, name, content)
-        assert busy.status_code == 429, name
-        assert busy.headers["retry-after"] == str(SCHEDULING.retry_after_seconds)
-        assert "background" in busy.json()["error"]["message"]
-        assert post_audio(client, name, content).status_code == 200, name
+        with inference_gate(client).job():
+            response = post_audio(client, name, content)
+        assert response.status_code == 200, name
         request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
         assert request["audio_path"] == "pyav_pcm"
         assert request["pyav_runs"] == 1
-    assert priorities == [False, False, False]
-    with gate.job():
-        pass
+    assert priorities == [True, True, True]
+
+
+def test_long_compressed_audio_is_rejected_when_background_busy(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gigaam_service import scheduling
+
+    app, client = service
+    monkeypatch.setattr(scheduling, "SCHEDULING", replace(scheduling.SCHEDULING, dictation_seconds=1))
+    priorities = record_priority(monkeypatch, app)
+    content = encode_tone(tmp_path / "long.flac", duration=2).read_bytes()
+    with inference_gate(client).job():
+        response = post_audio(client, "long.flac", content)
+    assert response.status_code == 429
+    assert not priorities
+    assert post_audio(client, "long.flac", content).status_code == 200
+    assert priorities == [False]
 
 
 def test_truncated_flac_returns_sanitized_decode_error(
@@ -509,7 +543,7 @@ def test_truncated_flac_returns_sanitized_decode_error(
     assert response.status_code == 400
     assert response.json()["error"]["message"] == "Unable to decode audio"
     request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
-    assert request["metrics_version"] == 8
+    assert request["metrics_version"] == 9
     assert request["pyav_runs"] == 1
     assert request["decoder_error_stage"] == "decode"
     assert isinstance(request["decoder_error_class"], str)
@@ -805,11 +839,11 @@ def test_wav_upload_through_audio_pipeline(
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        wav.writeframes(b"\0\0" * 160)
+        wav.writeframes(b"\0\0" * 320)
 
     def recognize(_engine: object, _gate: object, pcm: PCM, samples: int, _options: object) -> list[Segment]:
-        assert samples == 160
-        assert pcm.read() == b"\0\0" * 160
+        assert samples == 320
+        assert pcm.read() == b"\0\0" * 320
         return [{"text": "hello", "start": 0, "end": 0.01, "words": []}]
 
     monkeypatch.setattr(app, "recognize", recognize)
@@ -821,7 +855,7 @@ def test_wav_upload_through_audio_pipeline(
     )
     assert response.status_code == 200
     assert response.json()["text"] == "hello"
-    assert response.json()["duration"] == 0.01
+    assert response.json()["duration"] == 0.02
 
 
 def test_create_app_sizes_torch_threads_at_startup(
