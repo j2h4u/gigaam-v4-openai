@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, cast
@@ -528,25 +529,30 @@ def test_large_timestamp_gap_uses_bounded_chunks(monkeypatch: pytest.MonkeyPatch
 
 def test_matroska_gap_preserves_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "gap.mka"
-    generate_audio(
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:duration=4",
-        "-af",
-        "aselect='not(between(t,1,3))'",
-        "-c:a",
-        "flac",
-        str(path),
-    )
-    with audio_io.decode_pcm(UploadFile(file=io.BytesIO(path.read_bytes())), {}) as prepared:
+    generate_audio("-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:a", "flac", str(path))
+    damaged = io.BytesIO()
+    timestamps: list[float] = []
+    with av.open(path) as source, av.open(damaged, "w", format="matroska") as output:
+        stream = source.streams.audio[0]
+        target = output.add_stream_from_template(stream)
+        for packet in source.demux(stream):
+            if packet.pts is not None and packet.time_base is not None:
+                timestamp = float(packet.pts * packet.time_base)
+                if not 1 <= timestamp < 3:
+                    timestamps.append(timestamp)
+                    packet.stream = target
+                    output.mux(packet)
+    assert any(later - earlier > 1.8 for earlier, later in pairwise(timestamps))
+    data = damaged.getvalue()
+    with audio_io.decode_pcm(UploadFile(file=io.BytesIO(data)), {}) as prepared:
         pcm = prepared.pcm.read()
         assert 63900 <= prepared.samples <= 64100
     assert pcm[16000 * 2 * 3 // 2 : 16000 * 2 * 5 // 2] == bytes(16000 * 2)
+    assert any(pcm[16000 * 2 * 7 // 2 :])
     monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, max_duration_seconds=2))
     with (
         pytest.raises(transcription.AudioDurationError),
-        audio_io.decode_pcm(UploadFile(file=io.BytesIO(path.read_bytes())), {}),
+        audio_io.decode_pcm(UploadFile(file=io.BytesIO(data)), {}),
     ):
         pytest.fail("Oversized timeline reached recognition")
 
