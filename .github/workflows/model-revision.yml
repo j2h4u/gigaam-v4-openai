@@ -1,0 +1,131 @@
+name: Model revision
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # read the pinned revision
+    outputs:
+      changed: ${{ steps.upstream.outputs.changed }}
+      new_branches: ${{ steps.upstream.outputs.new_branches }}
+      has_new_branches: ${{ steps.upstream.outputs.has_new_branches }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - id: upstream
+        name: Compare pinned revision with Hugging Face
+        run: python scripts/check_model_revision.py | tee -a "$GITHUB_OUTPUT"
+
+  propose-revision:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # dispatch ci.yml: GITHUB_TOKEN pull requests do not trigger it
+      contents: write # push the model-revision branch
+      pull-requests: write # open the pull request
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - id: pin
+        name: Rewrite pinned revision
+        run: python scripts/check_model_revision.py --write | tee -a "$GITHUB_OUTPUT"
+
+      - name: Open pull request and run CI
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PINNED: ${{ steps.pin.outputs.pinned }}
+          REVISION: ${{ steps.pin.outputs.revision }}
+          SHORT_REVISION: ${{ steps.pin.outputs.short_revision }}
+        run: |
+          set -euo pipefail
+          branch="model-revision/${SHORT_REVISION}"
+          existing="$(gh pr list --head "$branch" --state all --json state,url --jq '.[0] | select(. != null) | "\(.state) \(.url)"')"
+          if [[ -n "$existing" ]]; then
+            echo "::notice::Pull request for ${REVISION} already exists: ${existing}"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -m "Pin GigaAM-v4 rnnt revision ${SHORT_REVISION}" -- gigaam_service/config.py
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" "HEAD:refs/heads/${branch}"
+
+          body="$(cat <<EOF
+          Голова ветки \`rnnt\` в [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4/tree/rnnt) сдвинулась.
+
+          - пин: [\`${PINNED}\`](https://huggingface.co/ai-sage/GigaAM-v4/commit/${PINNED})
+          - новая ревизия: [\`${REVISION}\`](https://huggingface.co/ai-sage/GigaAM-v4/commit/${REVISION})
+
+          > [!WARNING]
+          > Не сливать без ручной проверки качества на реальных диктовках.
+          > CI проверяет только загрузку этой ревизии в контейнере и распознавание синтетической фразы.
+
+          CI запущен на \`${branch}\` через \`workflow_dispatch\`: PR, открытый через \`GITHUB_TOKEN\`, сам workflow не запускает.
+          EOF
+          )"
+          gh pr create --base main --head "$branch" --title "Pin GigaAM-v4 rnnt revision ${SHORT_REVISION}" --body "$body"
+          gh workflow run ci.yml --ref "$branch"
+
+  report-branches:
+    needs: check
+    if: needs.check.outputs.has_new_branches == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write # open the new-branches issue
+    steps:
+      - name: Open issue about new upstream branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEW_BRANCHES: ${{ needs.check.outputs.new_branches }}
+        run: |
+          set -euo pipefail
+          title="GigaAM-v4 upstream has new branches: ${NEW_BRANCHES}"
+          existing="$(gh issue list --state all --limit 1000 --json title,url | jq -r --arg title "$title" 'map(select(.title == $title)) | .[0].url // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "::notice::Issue already exists: ${existing}"
+            exit 0
+          fi
+
+          body="$(cat <<EOF
+          В [ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) появились ветки вне известного набора \`main rnnt ctc ssl\`: \`${NEW_BRANCHES}\`.
+
+          Посмотреть их, затем добавить в \`KNOWN_BRANCHES\` в \`scripts/check_model_revision.py\` или перенести пин на новую ветку.
+          EOF
+          )"
+          gh issue create --title "$title" --body "$body"
