@@ -75,6 +75,9 @@ jobs:
           existing="$(gh pr list --head "$branch" --state all --json state,url --jq '.[0] | select(. != null) | "\(.state) \(.url)"')"
           if [[ -n "$existing" ]]; then
             echo "::notice::Pull request for ${REVISION} already exists: ${existing}"
+            if [[ "$existing" == OPEN\ * ]]; then
+              bash scripts/check_model_revision_ci.sh "$branch"
+            fi
             exit 0
           fi
 
@@ -98,7 +101,7 @@ jobs:
           EOF
           )"
           gh pr create --base main --head "$branch" --title "Pin GigaAM-v4 rnnt revision ${SHORT_REVISION}" --body "$body"
-          gh workflow run ci.yml --ref "$branch"
+          bash scripts/check_model_revision_ci.sh "$branch"
 
   report-branches:
     needs: check

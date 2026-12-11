@@ -178,7 +178,7 @@ def direct_wav(file: BinaryIO, metrics: dict[str, object]) -> WavPCM | None:
                 return None
             declared = wav.getnframes()
             start = file.tell()
-    except wave.Error, EOFError:
+    except wave.Error, EOFError, RuntimeError:
         return None
     metrics["audio_path"] = "direct_pcm"
     file.seek(4)
@@ -228,7 +228,7 @@ def deny_external_io(_url: str, _flags: int, _options: dict[str, str]) -> Binary
     raise PermissionError("External audio resources are disabled")
 
 
-def pcm_chunks(container: InputContainer, metrics: dict[str, object], started: float) -> Iterator[bytes]:
+def pcm_chunks(container: InputContainer, metrics: dict[str, object]) -> Iterator[av.AudioFrame]:
     stream = container.streams.audio[0]
     codec = stream.codec_context
     metrics.update(
@@ -237,21 +237,32 @@ def pcm_chunks(container: InputContainer, metrics: dict[str, object], started: f
         input_sample_rate=codec.sample_rate,
         input_channels=codec.channels,
     )
+    if stream.duration is not None and stream.time_base is not None:
+        metrics["input_stream_seconds"] = round(float(stream.duration * stream.time_base), 6)
     resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO.sample_rate)
     previous = None
     for frame in container.decode(stream):
         current = (frame.format.name, frame.layout.name, frame.sample_rate)
         if previous is not None and current != previous:
-            yield from resampled_chunks(resampler.resample(None), metrics, started)
+            yield from resampler.resample(None)
             resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO.sample_rate)
         previous = current
-        yield from resampled_chunks(resampler.resample(frame), metrics, started)
+        yield from resampler.resample(frame)
     if previous is not None:
-        yield from resampled_chunks(resampler.resample(None), metrics, started)
+        yield from resampler.resample(None)
 
 
-def resampled_chunks(frames: list[av.AudioFrame], metrics: dict[str, object], started: float) -> Iterator[bytes]:
+def timeline_chunks(frames: Iterable[av.AudioFrame], metrics: dict[str, object], started: float) -> Iterator[bytes]:
+    expected = None
     for frame in frames:
+        position = round(frame.pts * frame.time_base * AUDIO.sample_rate) if frame.pts is not None else None
+        if position is not None and expected is not None and position - expected > AUDIO.sample_rate // 10:
+            remaining = (position - expected) * AUDIO.pcm_sample_bytes
+            while remaining:
+                size = min(remaining, AUDIO.decoder_chunk_bytes)
+                yield bytes(size)
+                remaining -= size
+        expected = position + frame.samples if position is not None else None
         data = memoryview(frame.planes[0])[: frame.samples * AUDIO.pcm_sample_bytes]
         for offset in range(0, len(data), AUDIO.decoder_chunk_bytes):
             if "audio_first_pcm_seconds" not in metrics:
@@ -276,13 +287,13 @@ def spool_pyav_pcm(file: BinaryIO, metrics: dict[str, object], stack: ExitStack,
                 raise AudioDecodeError("Audio stream is missing")
             stage = "decode"
             spool = stack.enter_context(open_pcm_spool(memory_limit))
-            samples = write_pcm(pcm_chunks(container, metrics, started), spool)
+            samples = write_pcm(timeline_chunks(pcm_chunks(container, metrics), metrics, started), spool)
     except FFmpegError as exc:
         metrics.update(decoder_error_stage=stage, decoder_error_errno=exc.errno, decoder_error_class=type(exc).__name__)
         raise AudioDecodeError from exc
     metrics["pcm_storage"] = storage_kind(spool)
     metrics["pcm_source"] = "decoded"
-    return PreparedPCM(spool, samples, native_wav=False)
+    return PreparedPCM(spool, samples)
 
 
 @contextmanager
@@ -297,7 +308,7 @@ def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[Prepa
         metrics["pcm_storage"] = metrics["upload_storage"]
         metrics["pcm_source"] = "upload"
         metrics["audio_decode_seconds"] = round(time.perf_counter() - started, 6)
-        yield PreparedPCM(pcm, pcm.samples, native_wav=True)
+        yield PreparedPCM(pcm, pcm.samples)
         return
     file.seek(0)
     with ExitStack() as stack:

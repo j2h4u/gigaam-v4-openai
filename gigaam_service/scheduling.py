@@ -19,9 +19,9 @@ def exceeds_dictation_upload(content_length: int | None) -> bool:
     return content_length is not None and content_length > SCHEDULING.dictation_body_bytes
 
 
-def dictation(samples: int, *, native_wav: bool) -> bool:
-    """Dictation is a native 16 kHz mono PCM16 WAV no longer than the dictation limit."""
-    return native_wav and samples <= SCHEDULING.dictation_seconds * AUDIO.sample_rate
+def dictation(samples: int) -> bool:
+    """Classify decoded audio by its duration."""
+    return samples <= SCHEDULING.dictation_seconds * AUDIO.sample_rate
 
 
 def next_ticket[T](interactive: Sequence[T], background: Sequence[T], *, active: bool) -> T | None:
@@ -96,9 +96,9 @@ class RequestLease:
         self._stack.close()
 
 
-def admit(lease: RequestLease, samples: int, *, native_wav: bool) -> bool:
+def admit(lease: RequestLease, samples: int) -> bool:
     """Run dictation interactively; reserve the background slot for everything else and return False."""
-    if lease.reserved or not dictation(samples, native_wav=native_wav):
+    if lease.reserved or not dictation(samples):
         lease.reserve()
         return False
     return True

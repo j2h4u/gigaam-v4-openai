@@ -17,7 +17,7 @@ expose = ["AudioDecodeError", "UploadStorageError", "UploadTooLargeError", "deco
 
 [[interfaces]]
 from = ["gigaam_service.gigaam_adapter"]
-expose = ["DecodeOptions", "Model", "load_engine", "transcribe"]
+expose = ["DecodeOptions", "Model", "RecognitionStoppedError", "load_engine", "transcribe"]
 
 [[interfaces]]
 from = ["gigaam_service.openai_protocol"]

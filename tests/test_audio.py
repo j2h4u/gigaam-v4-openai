@@ -5,10 +5,13 @@ import wave
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, cast
 
+import av
 import pytest
 from av.error import FFmpegError, InvalidDataError
 from av.error import TimeoutError as AVTimeoutError
@@ -38,7 +41,6 @@ def test_direct_pcm_and_truncated_wav() -> None:
     with audio_io.decode_pcm(upload, metrics) as source:
         assert isinstance(source, PreparedPCM)
         assert source.samples == 100
-        assert source.native_wav is True
         assert source.pcm.read() == data
         source.pcm.seek(4)
         assert source.pcm.read(2) == data[4:6]
@@ -72,9 +74,9 @@ STREAMED_HEADERS = [(0xFFFFFFFF, 0xFFFFFFFF, "direct_pcm"), (0xFFFFFFFF, 0, "dir
 
 @pytest.mark.parametrize(("riff", "declared", "path"), STREAMED_HEADERS)
 def test_streamed_wav_uses_available_frames(riff: int, declared: int, path: str) -> None:
-    data = bytes(range(200))
+    data = bytes(range(200)) * 4
     metrics: dict[str, object] = {}
-    assert transcribe_upload(streamed_wav(data, riff, declared), metrics)["duration"] == 100 / 16000
+    assert transcribe_upload(streamed_wav(data, riff, declared), metrics)["duration"] == 400 / 16000
     assert metrics["audio_path"] == path
     with pytest.raises(transcription.AudioDurationError):
         transcribe_upload(streamed_wav(b"", riff, declared), {})
@@ -163,13 +165,15 @@ def test_pcm_spool_checks_disk_before_spilling(monkeypatch: pytest.MonkeyPatch) 
 def test_transcribe_audio_keeps_pcm_until_recognition_ends(
     monkeypatch: pytest.MonkeyPatch, sample_count: int, valid: bool
 ) -> None:
-    monkeypatch.setattr(transcription, "AUDIO", replace(transcription.AUDIO, sample_rate=4, max_duration_seconds=1))
+    monkeypatch.setattr(
+        transcription, "AUDIO", replace(transcription.AUDIO, sample_rate=4, min_samples=1, max_duration_seconds=1)
+    )
     events: list[str] = []
 
     @contextmanager
     def decode() -> Iterator[PreparedPCM]:
         events.append("open")
-        yield PreparedPCM(io.BytesIO(b"\x00\x00" * sample_count), sample_count, native_wav=True)
+        yield PreparedPCM(io.BytesIO(b"\x00\x00" * sample_count), sample_count)
         events.append("close")
 
     def recognize(prepared: PreparedPCM) -> list[Segment]:
@@ -197,7 +201,6 @@ def test_pyav_records_decoded_storage() -> None:
         with audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, file)), metrics) as prepared:
             assert "audio_decode_seconds" in metrics
             assert prepared.samples == 160
-            assert prepared.native_wav is False
     assert metrics["upload_storage"] == "memory"
     assert metrics["pcm_storage"] == "memory"
     assert metrics["pcm_source"] == "decoded"
@@ -454,7 +457,6 @@ def test_pyav_streams_upload_and_flushes_resampler() -> None:
     with audio_io.decode_pcm(UploadFile(file=upload), metrics) as prepared:
         assert prepared.samples == 160
         assert len(prepared.pcm.read()) == 320
-        assert not prepared.native_wav
     assert not upload.closed
     assert metrics["pyav_runs"] == 1
     assert metrics["audio_path"] == "pyav_pcm"
@@ -482,6 +484,93 @@ def test_pyav_rejects_truncated_flac(tmp_path: Path) -> None:
         audio_io.decode_pcm(UploadFile(file=io.BytesIO(data[: len(data) * 2 // 3])), {}),
     ):
         pytest.fail("Truncated FLAC reached recognition")
+
+
+def test_truncated_mp3_exposes_duration_discrepancy(tmp_path: Path) -> None:
+    path = encode_tone(tmp_path / "tone.mp3", duration=4)
+    data = path.read_bytes()
+    metrics: dict[str, object] = {}
+    with audio_io.decode_pcm(UploadFile(file=io.BytesIO(data[: len(data) * 2 // 3])), metrics) as prepared:
+        assert prepared.samples < 3 * 16000
+    assert metrics["input_stream_seconds"] == 4.0
+
+
+@pytest.mark.parametrize("samples", [0, 160, 319, 320])
+def test_minimum_model_input(samples: int) -> None:
+    content = wav_bytes(b"\0\0" * samples)
+    if samples < 320:
+        with pytest.raises(transcription.AudioDurationError):
+            transcribe_upload(content, {})
+    else:
+        assert transcribe_upload(content, {})["duration"] == 0.02
+
+
+@pytest.mark.parametrize("size", [14, 0x7FFFFFFF])
+def test_malformed_wav_header_is_decode_error(size: int) -> None:
+    data = bytearray(wav_bytes(b"\0\0" * 320))
+    data[16:20] = size.to_bytes(4, "little")
+    with pytest.raises(audio_io.AudioDecodeError):
+        transcribe_upload(bytes(data), {})
+
+
+def test_large_timestamp_gap_uses_bounded_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    frames = [av.AudioFrame(format="s16", layout="mono", samples=320) for _ in range(2)]
+    for frame, pts in zip(frames, (0, 10**12), strict=True):
+        frame.sample_rate = 16000
+        frame.time_base = Fraction(1, 16000)
+        frame.pts = pts
+    chunks = audio_io.timeline_chunks(frames, {}, 0)
+    assert len(next(chunks)) == 640
+    assert len(next(chunks)) == audio_io.AUDIO.decoder_chunk_bytes
+    monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, max_duration_seconds=1))
+    with audio_io.open_pcm_spool(1024) as spool, pytest.raises(transcription.AudioDurationError):
+        audio_io.write_pcm(chunks, spool)
+
+
+def test_matroska_gap_preserves_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "gap.mka"
+    generate_audio("-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:a", "flac", str(path))
+    damaged = io.BytesIO()
+    timestamps: list[float] = []
+    with av.open(path) as source, av.open(damaged, "w", format="matroska") as output:
+        stream = source.streams.audio[0]
+        target = output.add_stream_from_template(stream)
+        for packet in source.demux(stream):
+            if packet.pts is not None and packet.time_base is not None:
+                timestamp = float(packet.pts * packet.time_base)
+                if not 1 <= timestamp < 3:
+                    timestamps.append(timestamp)
+                    packet.stream = target
+                    output.mux(packet)
+    assert any(later - earlier > 1.8 for earlier, later in pairwise(timestamps))
+    data = damaged.getvalue()
+    with audio_io.decode_pcm(UploadFile(file=io.BytesIO(data)), {}) as prepared:
+        pcm = prepared.pcm.read()
+        assert 63900 <= prepared.samples <= 64100
+    assert pcm[16000 * 2 * 3 // 2 : 16000 * 2 * 5 // 2] == bytes(16000 * 2)
+    assert any(pcm[16000 * 2 * 7 // 2 :])
+    monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, max_duration_seconds=2))
+    with (
+        pytest.raises(transcription.AudioDurationError),
+        audio_io.decode_pcm(UploadFile(file=io.BytesIO(data)), {}),
+    ):
+        pytest.fail("Oversized timeline reached recognition")
+
+
+def test_nonzero_start_does_not_add_leading_silence(tmp_path: Path) -> None:
+    path = tmp_path / "offset.mka"
+    generate_audio(
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "flac", "-output_ts_offset", "30", str(path)
+    )
+    with audio_io.decode_pcm(UploadFile(file=io.BytesIO(path.read_bytes())), {}) as prepared:
+        assert abs(prepared.samples - 16000) < 100
+
+
+@pytest.mark.parametrize("extension", ["mp3", "ogg", "m4a", "webm"])
+def test_compressed_audio_preserves_duration(extension: str, tmp_path: Path) -> None:
+    path = encode_tone(tmp_path / f"full.{extension}", duration=4)
+    with audio_io.decode_pcm(UploadFile(file=io.BytesIO(path.read_bytes())), {}) as prepared:
+        assert abs(prepared.samples - 64000) < 400
 
 
 def test_pyav_selects_first_audio_stream(tmp_path: Path) -> None:
@@ -575,8 +664,7 @@ def test_pyav_closes_pcm_spool_when_decoding_fails(monkeypatch: pytest.MonkeyPat
 
 
 def test_pyav_classifies_timeout_during_decode(monkeypatch: pytest.MonkeyPatch) -> None:
-    def timeout_chunks(*_args: object) -> Iterator[bytes]:
-        yield b"\0\0"
+    def timeout_chunks(*_args: object) -> Iterator[object]:
         raise AVTimeoutError(110, "timed out")
 
     monkeypatch.setattr(audio_io, "pcm_chunks", timeout_chunks)

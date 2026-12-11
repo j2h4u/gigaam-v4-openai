@@ -1,4 +1,5 @@
 import io
+import threading
 import types
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -45,6 +46,29 @@ def test_stitches_speech_across_window_edge(service: object, monkeypatch: pytest
         adapter.DecodeOptions(words=False, metrics={}, measure_stage=unmeasured, interactive=True),
     )
     assert [(x["start"], x["end"]) for x in result] == [(10, 30), (80, 95), (110, 120)]
+
+
+def test_disconnect_stops_before_next_window(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gigaam_service import gigaam_adapter as adapter
+
+    assert service is not None
+    monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
+    monkeypatch.setattr(adapter, "SCHEDULING", replace(adapter.SCHEDULING, window_seconds=100, window_edge_seconds=10))
+    engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad=adapter.LongformVad(()))
+    monkeypatch.setattr(types, "_load_vad_from_assets", lambda *_args, **_kwargs: object(), raising=False)
+    windows: list[int] = []
+
+    def boundaries(*_args: object) -> list[tuple[float, float]]:
+        windows.append(1)
+        return [(10, 30)]
+
+    disconnected = threading.Event()
+    monkeypatch.setattr(adapter, "_vad_boundaries", boundaries)
+    monkeypatch.setattr(adapter, "_decode", lambda *_args: (disconnected.set(), {"text": "ok"})[1])
+    options = adapter.DecodeOptions(False, {}, unmeasured, True, disconnected)
+    with pytest.raises(adapter.RecognitionStoppedError):
+        adapter.transcribe(cast(adapter.Model, engine), InferenceGate(), io.BytesIO(b"\0\0" * 120), 120, options)
+    assert len(windows) == 1
 
 
 @pytest.mark.parametrize("interactive", [True, False])

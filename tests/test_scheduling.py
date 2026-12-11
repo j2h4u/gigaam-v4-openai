@@ -138,30 +138,24 @@ def test_exceeds_dictation_upload_bound(content_length: int | None, exceeds: boo
 
 
 @pytest.mark.parametrize(
-    ("samples", "native_wav", "expected"),
-    [
-        (1, True, True),
-        (DICTATION_SAMPLES, True, True),
-        (DICTATION_SAMPLES + 1, True, False),
-        (1, False, False),
-        (DICTATION_SAMPLES, False, False),
-    ],
+    ("samples", "expected"),
+    [(1, True), (DICTATION_SAMPLES, True), (DICTATION_SAMPLES + 1, False)],
 )
-def test_dictation_requires_native_wav_within_limit(samples: int, native_wav: bool, expected: bool) -> None:
-    assert dictation(samples, native_wav=native_wav) is expected
+def test_dictation_duration_limit(samples: int, expected: bool) -> None:
+    assert dictation(samples) is expected
 
 
 def test_background_admission_and_release() -> None:
     gate = InferenceGate()
     first, second, short = RequestLease(gate), RequestLease(gate), RequestLease(gate)
-    assert admit(first, DICTATION_SAMPLES + 1, native_wav=True) is False
+    assert admit(first, DICTATION_SAMPLES + 1) is False
     assert first.reserved
     with pytest.raises(BackgroundBusyError):
-        admit(second, 1, native_wav=False)
-    assert admit(short, DICTATION_SAMPLES, native_wav=True) is True
+        admit(second, DICTATION_SAMPLES + 1)
+    assert admit(short, DICTATION_SAMPLES) is True
     assert not short.reserved
     first.close()
-    assert admit(second, 1, native_wav=False) is False
+    assert admit(second, DICTATION_SAMPLES + 1) is False
     second.close()
     short.close()
     with gate.job():
@@ -173,7 +167,7 @@ def test_reserved_dictation_remains_background() -> None:
     lease = RequestLease(gate)
     lease.reserve()
     try:
-        assert admit(lease, 1, native_wav=True) is False
+        assert admit(lease, 1) is False
         with pytest.raises(BackgroundBusyError), gate.job():
             pass
     finally:

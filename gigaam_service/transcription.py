@@ -29,7 +29,6 @@ class PCM(Protocol):
 class PreparedPCM:
     pcm: PCM
     samples: int
-    native_wav: bool
 
 
 type Stage = Callable[[dict[str, object], str], AbstractContextManager[None]]
@@ -53,7 +52,7 @@ def transcribe_audio(metrics: dict[str, object], decode_pcm: Decode, recognize: 
     started = time.perf_counter()
     with decode_pcm() as prepared:
         samples = prepared.samples
-        if not 0 < samples <= AUDIO.max_duration_seconds * AUDIO.sample_rate:
+        if not AUDIO.min_samples <= samples <= AUDIO.max_duration_seconds * AUDIO.sample_rate:
             raise AudioDurationError
         metrics["audio_seconds"] = samples / AUDIO.sample_rate
         recognition_started = time.perf_counter()
