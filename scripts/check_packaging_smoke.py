@@ -6,7 +6,27 @@ import tempfile
 from pathlib import Path
 from venv import EnvBuilder
 
-MODULE_CHECK = "import importlib.util, sys; sys.exit(not all(importlib.util.find_spec(m) for m in ('gigaam_service.app', 'gigaam_service.audio_io', 'gigaam_service.config', 'gigaam_service.gigaam_adapter', 'gigaam_service.transcription')))"
+SERVICE_MODULES = (
+    "app",
+    "audio_io",
+    "config",
+    "gigaam_adapter",
+    "openai_protocol",
+    "scheduling",
+    "telemetry",
+    "transcription",
+)
+# Runs in a venv without dependencies: find each module and the container's factory without importing them.
+MODULE_CHECK = f"""
+import ast, importlib.util, sys
+specs = [importlib.util.find_spec(f"gigaam_service.{{name}}") for name in {SERVICE_MODULES!r}]
+if not all(spec and spec.origin for spec in specs):
+    sys.exit("missing service module")
+with open(specs[0].origin, encoding="utf-8") as source:
+    tree = ast.parse(source.read())
+if not any(isinstance(node, ast.FunctionDef) and node.name == "create_app" for node in tree.body):
+    sys.exit("gigaam_service.app has no create_app factory")
+"""
 
 
 def _run(command: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -42,7 +62,7 @@ def main() -> int:
             env=smoke_env,
         )
 
-    print("packaging smoke passed: wheel built, installed, service modules discoverable")
+    print("packaging smoke passed: wheel built, installed, service modules and app factory discoverable")
     return 0
 
 

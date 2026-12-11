@@ -9,14 +9,18 @@ from typing import cast
 
 import pytest
 
+from gigaam_service import gigaam_adapter as adapter
+from gigaam_service import scheduling
+from gigaam_service.app import AdmittedRecognition
+from gigaam_service.gigaam_adapter import Model
+from gigaam_service.transcription import PreparedPCM
 
-def test_dictation_runs_between_long_model_steps(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
-    from gigaam_service import gigaam_adapter as adapter
 
-    assert service is not None
+def test_dictation_runs_between_long_model_steps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
+    monkeypatch.setattr(scheduling, "AUDIO", replace(scheduling.AUDIO, sample_rate=1))
     monkeypatch.setattr(adapter, "SCHEDULING", replace(adapter.SCHEDULING, window_seconds=60))
-    gate = adapter.InferenceGate()
+    gate = scheduling.InferenceGate()
     short_queued = threading.Event()
     first_step = threading.Event()
     release_step = threading.Event()
@@ -28,7 +32,7 @@ def test_dictation_runs_between_long_model_steps(service: object, monkeypatch: p
             short_queued.set()
 
     gate._waiting = (InteractiveQueue(), deque())
-    engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad_asset_paths=())
+    engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad=adapter.LongformVad(()))
     monkeypatch.setattr(types, "_load_vad_from_assets", lambda *_args, **_kwargs: object(), raising=False)
 
     def boundaries(*_args: object) -> list[tuple[float, float]]:
@@ -39,24 +43,28 @@ def test_dictation_runs_between_long_model_steps(service: object, monkeypatch: p
         return []
 
     def decode(*args: object) -> dict[str, object]:
-        lock = cast(adapter.InferenceGate, args[1])
+        lock = cast(scheduling.InferenceGate, args[1])
         with lock.hold(interactive=True):
             events.append("dictation")
-        metrics = cast(dict[str, object], cast(tuple[object, ...], args[4])[1])
-        metrics["inference_seconds"] = 0.1
+        cast(adapter.DecodeOptions, args[4]).metrics["inference_seconds"] = 0.1
         return {"text": ""}
 
     monkeypatch.setattr(adapter, "_vad_boundaries", boundaries)
     monkeypatch.setattr(adapter, "_decode", decode)
 
-    def run(samples: int) -> None:
-        adapter.transcribe(cast(adapter.Model, engine), gate, io.BytesIO(b"\0\0" * samples), samples)
+    def run(samples: int, *, native_wav: bool) -> None:
+        lease = scheduling.RequestLease(gate)
+        prepared = PreparedPCM(io.BytesIO(b"\0\0" * samples), samples, native_wav=native_wav)
+        try:
+            AdmittedRecognition(cast(Model, engine), lease, False, {})(prepared)
+        finally:
+            lease.close()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        long = pool.submit(run, 600)
+        long = pool.submit(run, 600, native_wav=False)
         try:
             assert first_step.wait(5)
-            short = pool.submit(run, 1)
+            short = pool.submit(run, 1, native_wav=True)
             assert short_queued.wait(5)
         finally:
             release_step.set()

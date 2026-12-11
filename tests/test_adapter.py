@@ -1,9 +1,7 @@
 import io
-import threading
 import types
-from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
@@ -11,44 +9,11 @@ from typing import cast
 import pytest
 import torch
 
-from gigaam_service.transcription import Stage
+from gigaam_service.scheduling import InferenceGate
 
 
-def test_interactive_overtakes_waiting_background_fifo(service: object) -> None:
-    from gigaam_service.gigaam_adapter import InferenceGate
-
-    assert service is not None
-    gate = InferenceGate()
-    order: list[str] = []
-    queued = [threading.Event() for _ in range(4)]
-
-    class ObservedQueue(deque[object]):
-        def append(self, item: object) -> None:
-            super().append(item)
-            queued[sum(map(len, gate._waiting)) - 1].set()
-
-    gate._waiting = (ObservedQueue(), ObservedQueue())
-
-    def work(name: str, interactive: bool) -> None:
-        with gate.hold(interactive=interactive):
-            order.append(name)
-
-    threads = []
-    with gate.hold():
-        for name, interactive in [
-            ("background-1", False),
-            ("background-2", False),
-            ("short-1", True),
-            ("short-2", True),
-        ]:
-            thread = threading.Thread(target=work, args=(name, interactive))
-            thread.start()
-            threads.append(thread)
-            assert queued[len(threads) - 1].wait(timeout=5)
-    for thread in threads:
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-    assert order == ["short-1", "short-2", "background-1", "background-2"]
+def unmeasured(_metrics: dict[str, object], _name: str) -> AbstractContextManager[None]:
+    return nullcontext()
 
 
 def test_stitches_speech_across_window_edge(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,7 +23,7 @@ def test_stitches_speech_across_window_edge(service: object, monkeypatch: pytest
     monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
     monkeypatch.setattr(adapter, "SCHEDULING", replace(adapter.SCHEDULING, window_seconds=100, window_edge_seconds=10))
     boundaries = iter([[(10, 30), (80, 95)], [(0, 15), (30, 40)]])
-    engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad_asset_paths=())
+    engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad=adapter.LongformVad(()))
     module = types
     monkeypatch.setattr(module, "_load_vad_from_assets", lambda *_args, **_kwargs: object(), raising=False)
     monkeypatch.setattr(adapter, "_vad_boundaries", lambda *_args: next(boundaries))
@@ -66,106 +31,59 @@ def test_stitches_speech_across_window_edge(service: object, monkeypatch: pytest
     def decode(*args: object) -> dict[str, object]:
         pcm = cast(torch.Tensor, args[2])
         start = cast(int, args[3])
-        _, metrics, _, interactive = cast(tuple[bool, dict[str, object], Stage | None, bool], args[4])
-        assert interactive
-        metrics["inference_seconds"] = cast(float, metrics.get("inference_seconds", 0)) + 1
+        options = cast(adapter.DecodeOptions, args[4])
+        assert options.interactive
+        options.metrics["inference_seconds"] = cast(float, options.metrics.get("inference_seconds", 0)) + 1
         return {"text": str(start), "start": start, "end": start + pcm.numel()}
 
     monkeypatch.setattr(adapter, "_decode", decode)
-    result = adapter.transcribe(cast(adapter.Model, engine), adapter.InferenceGate(), io.BytesIO(b"\0\0" * 120), 120)
+    result = adapter.transcribe(
+        cast(adapter.Model, engine),
+        InferenceGate(),
+        io.BytesIO(b"\0\0" * 120),
+        120,
+        adapter.DecodeOptions(words=False, metrics={}, measure_stage=unmeasured, interactive=True),
+    )
     assert [(x["start"], x["end"]) for x in result] == [(10, 30), (80, 95), (110, 120)]
 
 
-@pytest.mark.parametrize(("samples", "interactive"), [(450, True), (5999, True), (6000, False)])
-def test_vad_path_uses_request_priority(
-    service: object, monkeypatch: pytest.MonkeyPatch, samples: int, interactive: bool
-) -> None:
+@pytest.mark.parametrize("interactive", [True, False])
+def test_vad_path_uses_request_priority(service: object, monkeypatch: pytest.MonkeyPatch, interactive: bool) -> None:
     from gigaam_service import gigaam_adapter as adapter
 
     assert service is not None
+    samples = 450
     monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=10))
     monkeypatch.setattr(adapter, "SCHEDULING", replace(adapter.SCHEDULING, window_seconds=600))
     priorities: list[bool] = []
 
-    class RecordingGate(adapter.InferenceGate):
+    class RecordingGate(InferenceGate):
         @contextmanager
-        def hold(self, *, interactive: bool = False) -> Iterator[None]:
+        def hold(self, *, interactive: bool) -> Iterator[None]:
             priorities.append(interactive)
             with super().hold(interactive=interactive):
                 yield
 
-    engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad_asset_paths=())
+    engine = SimpleNamespace(model=SimpleNamespace(_device="cpu"), _longform_vad=adapter.LongformVad(()))
     monkeypatch.setattr(types, "_load_vad_from_assets", lambda *_args, **_kwargs: object(), raising=False)
 
     monkeypatch.setattr(adapter, "_vad_boundaries", lambda *_args: [(0, samples / 10)])
 
     def decode(*args: object) -> dict[str, object]:
-        _, metrics, _, priority = cast(tuple[bool, dict[str, object], Stage | None, bool], args[4])
-        priorities.append(priority)
-        metrics["inference_seconds"] = 1
+        options = cast(adapter.DecodeOptions, args[4])
+        priorities.append(options.interactive)
+        options.metrics["inference_seconds"] = 1
         return {"text": "ok"}
 
     monkeypatch.setattr(adapter, "_decode", decode)
-    adapter.transcribe(cast(adapter.Model, engine), RecordingGate(), io.BytesIO(b"\0\0" * samples), samples)
+    adapter.transcribe(
+        cast(adapter.Model, engine),
+        RecordingGate(),
+        io.BytesIO(b"\0\0" * samples),
+        samples,
+        adapter.DecodeOptions(words=False, metrics={}, measure_stage=unmeasured, interactive=interactive),
+    )
     assert priorities == [interactive, interactive, interactive]
-
-
-def test_background_admission_and_release(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
-    from gigaam_service import gigaam_adapter as adapter
-
-    assert service is not None
-    monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
-    gate = adapter.InferenceGate()
-    engine = cast(adapter.Model, None)
-    pcm = io.BytesIO()
-    calls: list[int] = []
-
-    def run(_engine: object, _gate: object, _pcm: object, samples: int, **_options: object) -> list[adapter.Segment]:
-        calls.append(samples)
-        if samples == 600:
-            with pytest.raises(adapter.BackgroundBusyError):
-                adapter.transcribe(engine, gate, pcm, 600)
-            assert adapter.transcribe(engine, gate, pcm, 599) == []
-            raise RuntimeError("failed")
-        return []
-
-    monkeypatch.setattr(adapter, "_transcribe", run)
-    with pytest.raises(RuntimeError, match="failed"):
-        adapter.transcribe(engine, gate, pcm, 600)
-    with pytest.raises(RuntimeError, match="failed"):
-        adapter.transcribe(engine, gate, pcm, 600)
-    assert calls == [600, 599, 600, 599]
-
-
-def test_reserved_short_audio_remains_background(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
-    from gigaam_service import gigaam_adapter as adapter
-
-    assert service is not None
-    monkeypatch.setattr(adapter, "AUDIO", replace(adapter.AUDIO, sample_rate=1))
-    gate = adapter.InferenceGate()
-
-    def decode(*args: object) -> dict[str, object]:
-        _, metrics, _, interactive = cast(tuple[bool, dict[str, object], Stage | None, bool], args[4])
-        assert not interactive
-        metrics["inference_seconds"] = 1
-        return {"text": "ok"}
-
-    monkeypatch.setattr(adapter, "_decode", decode)
-    lease = adapter.RequestLease(gate)
-    lease.reserve()
-    try:
-        result = adapter.transcribe(cast(adapter.Model, None), gate, io.BytesIO(b"\0\0" * 30), 30, lease=lease)
-    finally:
-        lease.close()
-    assert result == [{"text": "ok"}]
-
-
-def test_lease_rejects_another_gate() -> None:
-    from gigaam_service import gigaam_adapter as adapter
-
-    lease = adapter.RequestLease(adapter.InferenceGate())
-    with pytest.raises(ValueError, match="different inference gate"):
-        adapter.transcribe(cast(adapter.Model, None), adapter.InferenceGate(), io.BytesIO(b""), 0, lease=lease)
 
 
 def test_short_pcm_is_decoded_once(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -177,14 +95,18 @@ def test_short_pcm_is_decoded_once(service: object, monkeypatch: pytest.MonkeyPa
     def decode(*args: object) -> dict[str, object]:
         pcm = cast(torch.Tensor, args[2])
         start = cast(int, args[3])
-        words, metrics, _, interactive = cast(tuple[bool, dict[str, object], Stage | None, bool], args[4])
-        assert interactive
-        metrics["inference_seconds"] = 1
-        return {"text": "ok", "start": start, "words": words, "pcm": pcm.tolist()}
+        options = cast(adapter.DecodeOptions, args[4])
+        assert options.interactive
+        options.metrics["inference_seconds"] = 1
+        return {"text": "ok", "start": start, "words": options.words, "pcm": pcm.tolist()}
 
     monkeypatch.setattr(adapter, "_decode", decode)
     result = adapter.transcribe(
-        cast(adapter.Model, None), adapter.InferenceGate(), io.BytesIO(b"\0\0" * 30), 30, words=True
+        cast(adapter.Model, None),
+        InferenceGate(),
+        io.BytesIO(b"\0\0" * 30),
+        30,
+        adapter.DecodeOptions(words=True, metrics={}, measure_stage=unmeasured, interactive=True),
     )
     assert result == [{"text": "ok", "start": 0, "words": True, "pcm": [0.0] * 30}]
 
@@ -206,9 +128,9 @@ def test_timing_stages_cover_gate_load_and_segmentation(service: object, monkeyp
         finally:
             active.pop()
 
-    class Gate(adapter.InferenceGate):
+    class Gate(InferenceGate):
         @contextmanager
-        def hold(self, *, interactive: bool = False) -> Iterator[None]:
+        def hold(self, *, interactive: bool) -> Iterator[None]:
             assert active[-1] in {"vad_load_gate_wait", "vad_segment_gate_wait", "asr_gate_wait"}
             with super().hold(interactive=interactive):
                 yield
@@ -232,9 +154,15 @@ def test_timing_stages_cover_gate_load_and_segmentation(service: object, monkeyp
         forward=lambda waveform, lengths: (waveform, lengths),
         _decode_head=lambda *_args: [("ok", None)],
     )
-    engine = cast(adapter.Model, SimpleNamespace(model=network, _longform_vad_asset_paths=()))
+    engine = cast(adapter.Model, SimpleNamespace(model=network, _longform_vad=adapter.LongformVad(())))
     metrics: dict[str, object] = {}
-    adapter.transcribe(engine, Gate(), io.BytesIO(b"\0\0" * 31), 31, metrics=metrics, measure_stage=measure)
+    adapter.transcribe(
+        engine,
+        Gate(),
+        io.BytesIO(b"\0\0" * 31),
+        31,
+        adapter.DecodeOptions(words=False, metrics=metrics, measure_stage=measure, interactive=True),
+    )
     assert stages == [
         "vad_load_gate_wait",
         "vad_load",
@@ -248,8 +176,16 @@ def test_timing_stages_cover_gate_load_and_segmentation(service: object, monkeyp
         "rnnt_decoder",
     ]
     assert metrics["asr_audio_seconds"] == 2
+    assert not {"queue_seconds", "encoder_seconds", "model_decode_seconds", "vad_seconds"} & metrics.keys()
+    assert "inference_seconds" in metrics
     stages.clear()
-    adapter.transcribe(engine, Gate(), io.BytesIO(b"\0\0" * 31), 31, metrics={}, measure_stage=measure)
+    adapter.transcribe(
+        engine,
+        Gate(),
+        io.BytesIO(b"\0\0" * 31),
+        31,
+        adapter.DecodeOptions(words=False, metrics={}, measure_stage=measure, interactive=True),
+    )
     assert "vad_load" not in stages
 
 
@@ -267,7 +203,11 @@ def test_vad_boundaries_merge_pad_and_split(service: object, monkeypatch: pytest
     vad = SimpleNamespace(step_sec=0.04, speech_probs=lambda *_args, **_kwargs: torch.zeros(1000))
     module = SimpleNamespace(speech_timestamps=lambda *_args: [(0.0, 35.0), (35.5, 40.0)], _min_prob_cuts=cuts)
     result = adapter._vad_boundaries(
-        cast(adapter.ModelModule, module), cast(adapter.Vad, vad), torch.zeros(45 * adapter.AUDIO.sample_rate), {}, None
+        cast(adapter.ModelModule, module),
+        cast(adapter.Vad, vad),
+        torch.zeros(45 * adapter.AUDIO.sample_rate),
+        {},
+        unmeasured,
     )
     assert calls == [(0.0, 35.0), (35.5, 40.0)]
     assert result == [(0.0, 20.0), (20.0, 40.2)]

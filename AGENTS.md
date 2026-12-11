@@ -8,7 +8,10 @@ offline integration and container startup. Run focused checks during edits.
 Fix findings in code. Keep the suppression budget at zero and preserve the
 independent Radon limits of CC 10 and CRAP 30 per production function.
 Keep tests offline, except the container smoke test, which downloads the
-pinned model on a cold cache. Mutation testing is outside the current gates.
+pinned model on a cold cache. The Hypothesis stateful models of admission
+and reservation run in the gates; keep them derandomized, without an example
+database, so every run checks the same sequences. Mutation testing is outside
+the current gates.
 
 The HTTP adapter composes the application and its audio/recognition adapters.
 Keep dependency directions and public import interfaces executable in

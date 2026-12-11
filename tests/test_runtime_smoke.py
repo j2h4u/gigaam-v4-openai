@@ -9,23 +9,30 @@ import pytest
 pytestmark = pytest.mark.integration
 
 
+HEALTH_DEADLINE = "SECONDS + 300"
+PASSED = "Container health and transcription passed"
+NO_WORD = "Transcription response did not contain the expected word in text"
+NOT_CREATED = "Could not create isolated smoke container"
+
+
 @pytest.mark.parametrize(
-    ("failure", "response", "owned_container", "expected"),
+    ("failure", "response", "owned_container", "outcome"),
     [
-        ("", '{"text":"Docker is ready"}', True, 0),
-        ("", '{"text":""}', True, 1),
-        ("", '{"text":"hello","other":"docker"}', True, 1),
-        ("", "not json docker", True, 1),
-        ("create_lost", '{"text":"Docker"}', True, 1),
-        ("create_external", '{"text":"Docker"}', False, 1),
-        ("unreachable", '{"text":"Docker"}', False, 1),
-        ("rm", '{"text":"Docker"}', True, 1),
-        ("late", '{"text":"Docker"}', True, 1),
+        ("", '{"text":"Docker is ready"}', True, (0, PASSED)),
+        ("", '{"text":""}', True, (1, NO_WORD)),
+        ("", '{"text":"hello","other":"docker"}', True, (1, NO_WORD)),
+        ("", "not json docker", True, (1, NO_WORD)),
+        ("create_lost", '{"text":"Docker"}', True, (1, NOT_CREATED)),
+        ("create_external", '{"text":"Docker"}', False, (1, "Smoke container is not owned by this attempt")),
+        ("unreachable", '{"text":"Docker"}', False, (1, "Could not verify smoke container ownership")),
+        ("rm", '{"text":"Docker"}', True, (1, PASSED)),
+        ("late", '{"text":"Docker"}', True, (1, "Smoke container did not become healthy in 300 seconds")),
     ],
 )
 def test_runtime_smoke_cleanup_and_response(
-    tmp_path: Path, failure: str, response: str, owned_container: bool, expected: int
+    tmp_path: Path, failure: str, response: str, owned_container: bool, outcome: tuple[int, str]
 ) -> None:
+    expected, message = outcome
     docker = tmp_path / "docker"
     docker.write_text(
         """#!/usr/bin/env python3
@@ -72,11 +79,13 @@ elif kind == 'rm' and failure == 'rm':
         RESPONSE=response,
     )
     root = Path(__file__).resolve().parents[1]
+    source = (root / "scripts/runtime_smoke.sh").read_text(encoding="utf-8")
+    assert source.count(HEALTH_DEADLINE) == 1
+    if failure == "late":
+        # The fake inspect sleeps 2 s, so a 1 s deadline has always expired when it returns.
+        source = source.replace(HEALTH_DEADLINE, "SECONDS + 1")
     script = tmp_path / "runtime_smoke.sh"
-    script.write_text(
-        (root / "scripts/runtime_smoke.sh").read_text(encoding="utf-8").replace("SECONDS + 300", "SECONDS + 1"),
-        encoding="utf-8",
-    )
+    script.write_text(source, encoding="utf-8")
     env["SMOKE_SCRIPT"] = str(script)
     result = subprocess.run(
         ["bash", "-c", 'exec bash "$SMOKE_SCRIPT"'],
@@ -88,6 +97,7 @@ elif kind == 'rm' and failure == 'rm':
         timeout=15,
     )
     assert result.returncode == expected, result.stderr
+    assert message in result.stdout + result.stderr
     commands = [cast(list[str], json.loads(line)) for line in log.read_text(encoding="utf-8").splitlines()]
     removed = [command for command in commands if command[0] == "rm"]
     assert bool(removed) == owned_container

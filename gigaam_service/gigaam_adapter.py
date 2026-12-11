@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import sys
 import time
-from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass
 from itertools import pairwise
-from threading import Condition, Lock
 from typing import Protocol, TypedDict, Unpack, cast, runtime_checkable
 
 import safetensors.torch as safetensors_torch
@@ -19,6 +18,12 @@ from transformers import AutoConfig
 
 from gigaam_service.config import AUDIO, MODEL, SCHEDULING
 from gigaam_service.transcription import PCM, Segment, Stage
+
+
+class InferenceHold(Protocol):
+    """Exclusive use of the shared model; interactive holds go before background holds."""
+
+    def hold(self, *, interactive: bool) -> AbstractContextManager[None]: ...
 
 
 class SafeTensorModule(Protocol):
@@ -45,7 +50,7 @@ class LoadedNetwork(Protocol):
 
 class LoadedModel(Protocol):
     model: LoadedNetwork
-    _longform_vad_asset_paths: tuple[str, ...]
+    _longform_vad: LongformVad
 
 
 def asset(name: str) -> str:
@@ -71,7 +76,7 @@ def load_engine() -> Model:
     loaded = cast(LoadedModel, model)
     loaded.model.float()
     loaded.model.cfg.encoder_autocast_dtype = "float32"
-    loaded._longform_vad_asset_paths = (asset("vad.safetensors"), asset("vad_config.json"))
+    loaded._longform_vad = LongformVad((asset("vad.safetensors"), asset("vad_config.json")))
     return cast(Model, model)
 
 
@@ -104,12 +109,6 @@ class Network(Protocol):
     ) -> list[tuple[str, list[WordItem] | None]]: ...
 
 
-@runtime_checkable
-class Model(Protocol):
-    model: Network
-    _longform_vad_asset_paths: tuple[str, ...]
-
-
 class VadLoadOptions(TypedDict):
     device: object
 
@@ -119,6 +118,20 @@ class Vad(Protocol):
     speech_probs: Callable[[torch.Tensor, int], torch.Tensor]
 
 
+@dataclass(slots=True)
+class LongformVad:
+    """Long-form VAD assets and the network loaded from them on first use."""
+
+    asset_paths: tuple[str, ...]
+    loaded: Vad | None = None
+
+
+@runtime_checkable
+class Model(Protocol):
+    model: Network
+    _longform_vad: LongformVad
+
+
 class ModelModule(Protocol):
     def _load_vad_from_assets(self, *_paths: str, **_kwargs: Unpack[VadLoadOptions]) -> Vad: ...
 
@@ -126,152 +139,53 @@ class ModelModule(Protocol):
     _min_prob_cuts: Callable[[float, float, Sequence[float], float, float, float], list[float]]
 
 
-class BackgroundBusyError(Exception):
-    pass
-
-
-class InferenceGate:
-    def __init__(self) -> None:
-        self._condition = Condition()
-        self._waiting: tuple[deque[object], deque[object]] = (deque(), deque())
-        self._active = False
-        self._background = Lock()
-
-    @contextmanager
-    def job(self, *, required: bool) -> Iterator[None]:
-        if not required:
-            yield
-            return
-        if not self._background.acquire(blocking=False):
-            raise BackgroundBusyError
-        try:
-            yield
-        finally:
-            self._background.release()
-
-    @contextmanager
-    def hold(self, *, interactive: bool = False) -> Iterator[None]:
-        ticket = object()
-        queue = self._waiting[0 if interactive else 1]
-        with self._condition:
-            queue.append(ticket)
-            try:
-                self._condition.wait_for(
-                    lambda: not self._active and queue[0] is ticket and (interactive or not self._waiting[0])
-                )
-            except BaseException:
-                queue.remove(ticket)
-                self._condition.notify_all()
-                raise
-            queue.popleft()
-            self._active = True
-        try:
-            yield
-        finally:
-            with self._condition:
-                self._active = False
-                self._condition.notify_all()
-
-
-class RequestLease:
-    def __init__(self, gate: InferenceGate) -> None:
-        self._gate = gate
-        self._lock = Lock()
-        self._stack = ExitStack()
-        self._reserved = False
-        self._workers = 0
-        self._closed = False
-
-    def reserved_for(self, gate: InferenceGate) -> bool:
-        if gate is not self._gate:
-            raise ValueError("Lease belongs to a different inference gate")
-        with self._lock:
-            return self._reserved
-
-    def reserve(self) -> None:
-        with self._lock:
-            if self._closed and not self._workers:
-                raise RuntimeError("Request already finished")
-            if not self._reserved:
-                self._stack.enter_context(self._gate.job(required=True))
-                self._reserved = True
-
-    def worker_started(self) -> None:
-        with self._lock:
-            if self._closed and not self._workers:
-                raise RuntimeError("Request already finished")
-            self._workers += 1
-
-    def worker_finished(self) -> None:
-        with self._lock:
-            self._workers -= 1
-            if self._closed and not self._workers:
-                self._stack.close()
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            if not self._workers:
-                self._stack.close()
-
-
-def _stage(measure_stage: Stage | None, metrics: dict[str, object], name: str) -> AbstractContextManager[None]:
-    return measure_stage(metrics, name) if measure_stage else nullcontext()
-
-
 @contextmanager
-def _measured_hold(
-    gate: InferenceGate, interactive: bool, measure_stage: Stage | None, metrics: dict[str, object], name: str
-) -> Iterator[None]:
+def _measured_hold(gate: InferenceHold, options: DecodeOptions, name: str) -> Iterator[None]:
     with ExitStack() as stack:
-        with _stage(measure_stage, metrics, name):
-            stack.enter_context(gate.hold(interactive=interactive))
+        with options.measure_stage(options.metrics, name):
+            stack.enter_context(gate.hold(interactive=options.interactive))
         yield
 
 
-def _pcm_to_tensor(pcm: bytes, metrics: dict[str, object], measure_stage: Stage | None, name: str) -> torch.Tensor:
-    with _stage(measure_stage, metrics, name):
+def _accumulate(metrics: dict[str, object], name: str, amount: float) -> None:
+    metrics[name] = cast(float, metrics.get(name, 0)) + amount
+
+
+def _pcm_to_tensor(pcm: bytes, metrics: dict[str, object], measure_stage: Stage, name: str) -> torch.Tensor:
+    with measure_stage(metrics, name):
         return torch.frombuffer(bytearray(pcm), dtype=torch.int16).float() / 32768
 
 
-def _decode(
-    engine: Model,
-    lock: InferenceGate,
-    waveform: torch.Tensor,
-    start: int,
-    options: tuple[bool, dict[str, object], Stage | None, bool],
-) -> Segment:
-    words, metrics, measure_stage, interactive = options
+@dataclass(frozen=True, slots=True)
+class DecodeOptions:
+    """Per-request recognition settings: word timecodes, metrics sink, stage timer and priority."""
+
+    words: bool
+    metrics: dict[str, object]
+    measure_stage: Stage
+    interactive: bool
+
+
+def _decode(engine: Model, lock: InferenceHold, waveform: torch.Tensor, start: int, options: DecodeOptions) -> Segment:
+    metrics, measure_stage = options.metrics, options.measure_stage
     lengths = torch.tensor([waveform.numel()])
     waveform = waveform.unsqueeze(0)
-    queued = time.perf_counter()
-    with _measured_hold(lock, interactive, measure_stage, metrics, "asr_gate_wait"), torch.inference_mode():
-        metrics["queue_seconds"] = cast(float, metrics.get("queue_seconds", 0)) + time.perf_counter() - queued
+    with _measured_hold(lock, options, "asr_gate_wait"), torch.inference_mode():
         started = time.perf_counter()
-        with _stage(measure_stage, metrics, "encoder"):
+        with measure_stage(metrics, "encoder"):
             encoded, encoded_lengths = engine.model.forward(waveform, lengths)
-        decoded_at = time.perf_counter()
-        with _stage(measure_stage, metrics, "rnnt_decoder"):
+        with measure_stage(metrics, "rnnt_decoder"):
             text, word_items = engine.model._decode_head(
                 engine.model.heads["e2e"],
                 engine.model.decodings["e2e"],
                 encoded,
                 encoded_lengths,
                 lengths,
-                words,
+                options.words,
             )[0]
-        elapsed = time.perf_counter() - started
-        metrics["encoder_seconds"] = cast(float, metrics.get("encoder_seconds", 0)) + decoded_at - started
-        metrics["model_decode_seconds"] = (
-            cast(float, metrics.get("model_decode_seconds", 0)) + elapsed - (decoded_at - started)
-        )
-        metrics["inference_seconds"] = cast(float, metrics.get("inference_seconds", 0)) + elapsed
-        metrics["output_text_tokens"] = cast(int, metrics.get("output_text_tokens", 0)) + len(
-            engine.model.decodings["e2e"].tokenizer.model.encode(text)
-        )
-    metrics["asr_audio_seconds"] = cast(float, metrics.get("asr_audio_seconds", 0)) + (
-        waveform.numel() / AUDIO.sample_rate
-    )
+        _accumulate(metrics, "inference_seconds", time.perf_counter() - started)
+        _accumulate(metrics, "output_text_tokens", len(engine.model.decodings["e2e"].tokenizer.model.encode(text)))
+    _accumulate(metrics, "asr_audio_seconds", waveform.numel() / AUDIO.sample_rate)
     offset = start / AUDIO.sample_rate
     return {
         "text": text,
@@ -337,11 +251,11 @@ def _vad_group_boundaries(
 
 
 def _vad_boundaries(
-    module: ModelModule, vad: Vad, waveform: torch.Tensor, metrics: dict[str, object], measure_stage: Stage | None
+    module: ModelModule, vad: Vad, waveform: torch.Tensor, metrics: dict[str, object], measure_stage: Stage
 ) -> list[tuple[float, float]]:
-    with _stage(measure_stage, metrics, "vad_neural_network"):
+    with measure_stage(metrics, "vad_neural_network"):
         probs = cast(Sequence[float], vad.speech_probs(waveform, SCHEDULING.vad_batch_size).numpy())
-    with _stage(measure_stage, metrics, "vad_boundaries"):
+    with measure_stage(metrics, "vad_boundaries"):
         duration = waveform.numel() / AUDIO.sample_rate
         speech = module.speech_timestamps(probs, vad.step_sec, duration)
         limit = (
@@ -361,45 +275,24 @@ def _vad_boundaries(
         ]
 
 
-class TranscribeOptions(TypedDict, total=False):
-    words: bool
-    metrics: dict[str, object] | None
-    measure_stage: Stage | None
-    lease: RequestLease
+def _longform_vad(engine: Model, module: ModelModule, metrics: dict[str, object], measure_stage: Stage) -> Vad:
+    """Return the cached long-form VAD; the caller holds the inference gate."""
+    holder = engine._longform_vad
+    if holder.loaded is None:
+        with measure_stage(metrics, "vad_load"):
+            holder.loaded = module._load_vad_from_assets(*holder.asset_paths, device=engine.model._device)
+    return holder.loaded
 
 
 def transcribe(
     engine: Model,
-    inference_gate: InferenceGate,
+    inference_gate: InferenceHold,
     pcm_file: PCM,
     samples: int,
-    **options: Unpack[TranscribeOptions],
+    options: DecodeOptions,
 ) -> list[Segment]:
-    """Transcribe a seekable PCM16 mono 16 kHz file; return global segment times."""
-    lease = options.get("lease")
-    reserved = lease.reserved_for(inference_gate) if lease is not None else False
-    interactive = not reserved and samples < SCHEDULING.call_seconds * AUDIO.sample_rate
-    if not interactive and lease is not None:
-        lease.reserve()
-    with inference_gate.job(required=not interactive and lease is None):
-        return _transcribe(engine, inference_gate, pcm_file, samples, interactive=interactive, **options)
-
-
-def _transcribe(
-    engine: Model,
-    inference_gate: InferenceGate,
-    pcm_file: PCM,
-    samples: int,
-    *,
-    interactive: bool,
-    **options: Unpack[TranscribeOptions],
-) -> list[Segment]:
-    if unknown := options.keys() - {"words", "metrics", "measure_stage", "lease"}:
-        raise TypeError(f"Unexpected options: {unknown}")
-    words = options.get("words", False)
-    metrics = options.get("metrics")
-    measure_stage = options.get("measure_stage")
-    metrics = metrics if metrics is not None else {}
+    """Transcribe a seekable PCM16 mono 16 kHz file at the options' priority; return global segment times."""
+    metrics, measure_stage = options.metrics, options.measure_stage
     if samples <= SCHEDULING.direct_seconds * AUDIO.sample_rate:
         pcm_file.seek(0)
         result = [
@@ -410,7 +303,7 @@ def _transcribe(
                     pcm_file.read(samples * AUDIO.pcm_sample_bytes), metrics, measure_stage, "pcm_to_tensor"
                 ),
                 0,
-                (words, metrics, measure_stage, interactive),
+                options,
             )
         ]
         metrics["rtf"] = cast(float, metrics["inference_seconds"]) / (samples / AUDIO.sample_rate)
@@ -419,14 +312,10 @@ def _transcribe(
     metrics["audio_path"] = cast(str, metrics.get("audio_path", "pcm")) + "_longform"
     module = cast(ModelModule, sys.modules[type(engine).__module__])
     with (
-        _measured_hold(inference_gate, interactive, measure_stage, metrics, "vad_load_gate_wait"),
+        _measured_hold(inference_gate, options, "vad_load_gate_wait"),
         torch.inference_mode(),
     ):
-        vad = getattr(engine, "_longform_vad", None)
-        if vad is None:
-            with _stage(measure_stage, metrics, "vad_load"):
-                vad = module._load_vad_from_assets(*engine._longform_vad_asset_paths, device=engine.model._device)
-            object.__setattr__(engine, "_longform_vad", vad)
+        vad = _longform_vad(engine, module, metrics, measure_stage)
 
     result: list[Segment] = []
     position = 0
@@ -439,14 +328,12 @@ def _transcribe(
         if not window_samples:
             raise EOFError("PCM file ended before its declared sample count")
         waveform = _pcm_to_tensor(pcm, metrics, measure_stage, "vad_pcm_to_tensor")
-        vad_started = time.perf_counter()
         with (
-            _measured_hold(inference_gate, interactive, measure_stage, metrics, "vad_segment_gate_wait"),
+            _measured_hold(inference_gate, options, "vad_segment_gate_wait"),
             torch.inference_mode(),
-            _stage(measure_stage, metrics, "vad_segment_audio"),
+            measure_stage(metrics, "vad_segment_audio"),
         ):
             boundaries = _vad_boundaries(module, vad, waveform, metrics, measure_stage)
-        metrics["vad_seconds"] = cast(float, metrics.get("vad_seconds", 0)) + time.perf_counter() - vad_started
         advance = _window_advance(boundaries, window_samples, position + window_samples == samples)
         for start, end in boundaries:
             first = round(start * AUDIO.sample_rate)
@@ -456,7 +343,7 @@ def _transcribe(
                     inference_gate,
                     waveform[first : round(end * AUDIO.sample_rate)],
                     position + first,
-                    (words, metrics, measure_stage, interactive),
+                    options,
                 )
             )
         if advance <= 0:
