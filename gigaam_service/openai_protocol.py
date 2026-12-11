@@ -1,7 +1,5 @@
 """OpenAI transcription form: validation, request metrics and response bodies."""
 
-import re
-
 from starlette.datastructures import FormData, UploadFile
 
 from gigaam_service.config import MODEL
@@ -15,7 +13,6 @@ OPTIONAL_DEFAULTS: dict[str, tuple[str | None, ...]] = {
     "temperature": (None, "", "0", "0.0"),
     "chunking_strategy": (None, "auto"),
 }
-FORM_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\[\]-]{0,63}")
 FORM_FIELDS = {"file", "model", "response_format", "stream", "timestamp_granularities[]", "timestamp_granularities"}
 LANGUAGES = {"ru": "russian", "en": "english"}
 
@@ -30,20 +27,38 @@ def requested_timecodes(form: FormData, response_format: str | UploadFile) -> li
     return [value for value in _supplied_timecodes(form) if isinstance(value, str) and value in {"segment", "word"}]
 
 
+def _logged(value: str | UploadFile) -> object:
+    if isinstance(value, UploadFile):
+        return {"filename": value.filename, "content_type": value.content_type, "size": value.size}
+    return value
+
+
+def _field_value(form: FormData, name: str) -> object:
+    values = [_logged(value) for value in form.getlist(name)]
+    return values[0] if len(values) == 1 else values
+
+
+def _ignored_options(form: FormData, granularities: list[str]) -> dict[str, object]:
+    ignored = {
+        name: _field_value(form, name) for name, defaults in OPTIONAL_DEFAULTS.items() if form.get(name) not in defaults
+    }
+    supplied = _supplied_timecodes(form)
+    if len(supplied) != len(granularities):
+        ignored["timestamp_granularities"] = [_logged(value) for value in supplied]
+    return ignored
+
+
 def record_form_metrics(metrics: dict[str, object], form: FormData, granularities: list[str]) -> None:
     file = form.get("file")
     model = form.get("model")
     response_format = form.get("response_format", "json")
     stream = form.get("stream")
-    ignored = [name for name, defaults in OPTIONAL_DEFAULTS.items() if form.get(name) not in defaults]
-    if len(_supplied_timecodes(form)) != len(granularities):
-        ignored.append("timestamp_granularities")
+    unknown = sorted(set(form) - FORM_FIELDS - OPTIONAL_DEFAULTS.keys())
     metrics.update(
         upload_bytes=file.size if isinstance(file, UploadFile) else None,
-        prompt_ignored="prompt" in ignored,
-        ignored_options=ignored,
-        form_fields=sorted(name for name in form if FORM_FIELD_NAME.fullmatch(name)),
-        unknown_option_count=len(set(form) - FORM_FIELDS - OPTIONAL_DEFAULTS.keys()),
+        ignored_options=_ignored_options(form, granularities),
+        unknown_fields={name: _field_value(form, name) for name in unknown},
+        form_fields=sorted(form),
         requested_model=model if model in MODELS else None,
         response_format=response_format if response_format in RESPONSE_FORMATS else None,
         timestamp_granularities=granularities,

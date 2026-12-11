@@ -1,7 +1,8 @@
 import io
+import json
 
 import pytest
-from starlette.datastructures import FormData, UploadFile
+from starlette.datastructures import FormData, Headers, UploadFile
 
 from gigaam_service.openai_protocol import format_result, record_form_metrics, requested_timecodes, validate_form
 from gigaam_service.transcription import Result
@@ -86,17 +87,16 @@ def test_requested_timecodes(
 
 
 def test_records_metrics_for_a_minimal_request() -> None:
-    metrics: dict[str, object] = {"metrics_version": 6}
+    metrics: dict[str, object] = {"metrics_version": 7}
 
-    record_form_metrics(metrics, FormData([("file", audio()), ("model", "whisper-1")]), [])
+    record_form_metrics(metrics, FormData([("file", audio()), ("model", "whisper-1"), ("prompt", "")]), [])
 
     assert metrics == {
-        "metrics_version": 6,
+        "metrics_version": 7,
         "upload_bytes": 3,
-        "prompt_ignored": False,
-        "ignored_options": [],
-        "form_fields": ["file", "model"],
-        "unknown_option_count": 0,
+        "ignored_options": {},
+        "unknown_fields": {},
+        "form_fields": ["file", "model", "prompt"],
         "requested_model": "whisper-1",
         "response_format": "json",
         "timestamp_granularities": [],
@@ -104,46 +104,70 @@ def test_records_metrics_for_a_minimal_request() -> None:
     }
 
 
-def test_records_ignored_unknown_and_unsafe_values() -> None:
+def test_records_ignored_and_unknown_values_in_full() -> None:
+    prompt = "Имена: Анна, Борис. " * 200
+    attachment = UploadFile(
+        io.BytesIO(b"hint"), size=4, filename="hint.txt", headers=Headers({"content-type": "text/plain"})
+    )
     form = FormData(
         [
             ("file", "text instead of upload"),
             ("model", "gpt-4o"),
-            ("response_format", "srt"),
+            ("response_format", "verbose_json"),
             ("stream", "yes"),
             ("language", "de"),
-            ("prompt", "имена"),
-            ("temperature", "0"),
+            ("prompt", prompt),
+            ("temperature", "0.2"),
+            ("chunking_strategy", "manual"),
+            ("timestamp_granularities[]", "word"),
             ("timestamp_granularities[]", "char"),
-            ("extra_option", "x"),
-            ("bad name!", "x"),
+            ("client_hint", "dictation"),
+            ("tag", "a"),
+            ("tag", "b"),
+            ("attachment", attachment),
+            ('bad "name"\n!', "x"),
         ]
     )
     metrics: dict[str, object] = {}
 
-    record_form_metrics(metrics, form, [])
+    record_form_metrics(metrics, form, ["word"])
 
     assert metrics == {
         "upload_bytes": None,
-        "prompt_ignored": True,
-        "ignored_options": ["language", "prompt", "timestamp_granularities"],
+        "ignored_options": {
+            "language": "de",
+            "prompt": prompt,
+            "temperature": "0.2",
+            "chunking_strategy": "manual",
+            "timestamp_granularities": ["word", "char"],
+        },
+        "unknown_fields": {
+            "attachment": {"filename": "hint.txt", "content_type": "text/plain", "size": 4},
+            'bad "name"\n!': "x",
+            "client_hint": "dictation",
+            "tag": ["a", "b"],
+        },
         "form_fields": [
-            "extra_option",
+            "attachment",
+            'bad "name"\n!',
+            "chunking_strategy",
+            "client_hint",
             "file",
             "language",
             "model",
             "prompt",
             "response_format",
             "stream",
+            "tag",
             "temperature",
             "timestamp_granularities[]",
         ],
-        "unknown_option_count": 2,
         "requested_model": None,
-        "response_format": None,
-        "timestamp_granularities": [],
+        "response_format": "verbose_json",
+        "timestamp_granularities": ["word"],
         "stream": None,
     }
+    assert json.loads(json.dumps(metrics, ensure_ascii=False)) == metrics
 
 
 def test_formats_text_and_json() -> None:

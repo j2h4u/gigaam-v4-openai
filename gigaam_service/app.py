@@ -253,7 +253,7 @@ class AdmittedRecognition:
 
 async def transcribe_request(request: Request) -> JSONResponse | PlainTextResponse | dict[str, object]:
     metrics = cast(dict[str, object], request.state.metrics)
-    metrics.update(metrics_version=6, ffmpeg_runs=0)
+    metrics.update(metrics_version=7, ffmpeg_runs=0)
     state = service_state(request)
     try:
         async with upload_form(request, state.memory_slots) as form:

@@ -87,18 +87,18 @@ def test_optional_form_variations_are_ignored_and_logged(
             "language": "private-context",
             "temperature": "0.5",
             "chunking_strategy": "manual",
-            "client_hint": "private-context",
-            "private name": "hidden",
+            "prompt": "Полный текст подсказки",
+            "client_hint": "dictation",
+            "private name": "visible",
             "timestamp_granularities[]": "word",
         },
     )
 
     assert response.status_code == 200
     assert response.json() == {"text": "hello world"}
-    assert "private-" not in caplog.text
     request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
     assert request["request_id"] == response.headers["X-Request-ID"]
-    assert request["metrics_version"] == 6
+    assert request["metrics_version"] == 7
     assert cast(float, request["worker_await_seconds"]) == pytest.approx(
         sum(cast(float, request[name]) for name in ("worker_queue_seconds", "worker_seconds", "worker_resume_seconds")),
         abs=0.000003,
@@ -116,14 +116,22 @@ def test_optional_form_variations_are_ignored_and_logged(
         ),
         abs=0.000003,
     )
-    assert request["ignored_options"] == ["language", "temperature", "chunking_strategy", "timestamp_granularities"]
-    assert request["unknown_option_count"] == 2
+    assert request["ignored_options"] == {
+        "language": "private-context",
+        "prompt": "Полный текст подсказки",
+        "temperature": "0.5",
+        "chunking_strategy": "manual",
+        "timestamp_granularities": ["word"],
+    }
+    assert request["unknown_fields"] == {"client_hint": "dictation", "private name": "visible"}
     assert request["form_fields"] == [
         "chunking_strategy",
         "client_hint",
         "file",
         "language",
         "model",
+        "private name",
+        "prompt",
         "temperature",
         "timestamp_granularities[]",
     ]
