@@ -1,8 +1,30 @@
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from gigaam_service import config
+
+type HostFactory = Callable[[set[int], str | None, bool], Path]
+
+
+@pytest.fixture
+def host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> HostFactory:
+    """Pin the process affinity and build a sysfs tree with an optional cgroup quota and CPU topology."""
+
+    def build(cpus: set[int], quota: str | None, topology: bool) -> Path:
+        monkeypatch.setattr(config.os, "sched_getaffinity", lambda _pid: cpus)
+        if quota is not None:
+            (tmp_path / "fs/cgroup").mkdir(parents=True)
+            (tmp_path / "fs/cgroup/cpu.max").write_text(quota)
+        if topology:
+            for cpu in range(8):
+                siblings = tmp_path / f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+                siblings.parent.mkdir(parents=True)
+                siblings.write_text(f"{cpu % 4},{cpu % 4 + 4}\n")
+        return tmp_path
+
+    return build
 
 
 @pytest.mark.parametrize(
@@ -19,31 +41,17 @@ from gigaam_service import config
     ],
 )
 def test_cpu_thread_selection(
-    monkeypatch: pytest.MonkeyPatch, cpus: set[int], quota: str | None, topology: bool, expected: int
+    host: HostFactory, cpus: set[int], quota: str | None, topology: bool, expected: int
 ) -> None:
-    monkeypatch.setattr(config.os, "sched_getaffinity", lambda _pid: cpus)
-
-    def read(path: Path, **_kwargs: object) -> str:
-        if path.name == "cpu.max":
-            if quota is None:
-                raise FileNotFoundError
-            return quota
-        if not topology:
-            raise FileNotFoundError
-        cpu = int(path.parent.parent.name.removeprefix("cpu"))
-        return f"{cpu % 4},{cpu % 4 + 4}"
-
-    monkeypatch.setattr(Path, "read_text", read)
-    assert config.torch_cpu_threads() == expected
+    assert config.torch_cpu_threads(host(cpus, quota, topology)) == expected
 
 
-def test_cpu_fallback_and_runtime_value_is_fixed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cpu_fallback_without_affinity(monkeypatch: pytest.MonkeyPatch, host: HostFactory) -> None:
+    sys_root = host(set(), None, False)
+
     def unavailable(_pid: int) -> set[int]:
         raise OSError
 
     monkeypatch.setattr(config.os, "sched_getaffinity", unavailable)
     monkeypatch.setattr(config.os, "process_cpu_count", lambda: 3)
-    monkeypatch.setattr(config, "cpu_quota", lambda: None)
-    runtime = config.RuntimeConfig()
-    monkeypatch.setattr(config.os, "process_cpu_count", lambda: 1)
-    assert runtime.torch_threads == 3
+    assert config.torch_cpu_threads(sys_root) == 3

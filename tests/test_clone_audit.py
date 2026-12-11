@@ -1,5 +1,7 @@
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -20,7 +22,8 @@ def test_offline_default_and_fresh_reports(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(clone_audit, "_run", run)
     assert clone_audit.main(["--output", str(tmp_path)]) == 0
     first = _report(tmp_path)
-    assert first["state"] == "complete"
+    assert first["state"] == "offline_complete"
+    assert first["errors"] == []
     assert first["scope"] == ["gigaam_service", "scripts"]
     assert run.call_count == 1
     assert "--semantic" not in run.call_args.args[0]
@@ -32,20 +35,66 @@ def test_offline_default_and_fresh_reports(tmp_path: Path, monkeypatch: pytest.M
     assert second["scope"] == ["gigaam_service", "scripts", "tests"]
 
 
-def test_interrupted_run_keeps_previous_report_and_publishes_incomplete(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, clone_audit.AuditTerminatedError])
+def test_interrupted_run_keeps_previous_report_and_publishes_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]
 ) -> None:
     monkeypatch.setattr(clone_audit, "_run", Mock(return_value=""))
     assert clone_audit.main(["--output", str(tmp_path)]) == 0
     previous = _report(tmp_path)
-    monkeypatch.setattr(clone_audit, "_run", Mock(side_effect=KeyboardInterrupt))
-    with pytest.raises(KeyboardInterrupt):
+    monkeypatch.setattr(clone_audit, "_run", Mock(side_effect=interrupt))
+    with pytest.raises(interrupt):
         clone_audit.main(["--output", str(tmp_path)])
     current = _report(tmp_path)
-    assert current["state"] == "incomplete"
+    assert current["state"] == "failed"
+    assert current["errors"] == [interrupt.__name__]
     assert current["run"] != previous["run"]
     assert json.loads((Path(str(previous["run"])) / "audit.json").read_text()) == previous
     assert (tmp_path / "audit.json").resolve() == Path(str(current["run"])) / "audit.json"
+
+
+def test_sigterm_publishes_failed_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    previous_handler = signal.getsignal(signal.SIGTERM)
+
+    def terminate(*_args: object) -> str:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return ""
+
+    monkeypatch.setattr(clone_audit, "_run", terminate)
+    with pytest.raises(clone_audit.AuditTerminatedError):
+        clone_audit.main(["--output", str(tmp_path)])
+    assert _report(tmp_path)["state"] == "failed"
+    assert signal.getsignal(signal.SIGTERM) is previous_handler
+
+
+def test_report_published_while_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[object] = []
+
+    def observe(*_args: object) -> str:
+        observed.append(_report(tmp_path)["state"])
+        return ""
+
+    monkeypatch.setattr(clone_audit, "_run", observe)
+    assert clone_audit.main(["--output", str(tmp_path)]) == 0
+    assert observed == ["running"]
+
+
+@pytest.mark.parametrize("interrupt", [None, KeyboardInterrupt])
+def test_cleanup_failure_still_publishes_terminal_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException] | None
+) -> None:
+    monkeypatch.setattr(clone_audit, "_run", Mock(return_value="", side_effect=interrupt))
+    monkeypatch.setattr(clone_audit.shutil, "rmtree", Mock(side_effect=PermissionError("locked")))
+    if interrupt is None:
+        assert clone_audit.main(["--output", str(tmp_path)]) == 1
+        expected = "offline_complete"
+    else:
+        with pytest.raises(interrupt):
+            clone_audit.main(["--output", str(tmp_path)])
+        expected = "failed"
+    report = _report(tmp_path)
+    assert report["state"] == expected
+    assert cast("list[str]", report["errors"])[-1] == "cleanup: locked"
 
 
 def test_older_run_cannot_replace_newer_pointer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -62,7 +111,7 @@ def test_older_run_cannot_replace_newer_pointer(tmp_path: Path, monkeypatch: pyt
     current = _report(tmp_path)
     reports = [_report(path.parent) for path in tmp_path.glob("run-*/audit.json")]
     assert len(reports) == 2
-    assert all(report["state"] == "complete" for report in reports)
+    assert all(report["state"] == "offline_complete" for report in reports)
     assert current == newer[0]
     assert (tmp_path / "audit.json").resolve() == Path(str(current["run"])) / "audit.json"
 
@@ -84,7 +133,7 @@ def test_semantic_requires_explicit_configuration(
     assert _report(tmp_path)["state"] == "failed"
 
 
-def test_semantic_failure_is_incomplete_and_redacts_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_semantic_failure_keeps_offline_result_and_redacts_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JSCPD_SEMANTIC_API_KEY", "fixture-secret")
     monkeypatch.setattr(clone_audit, "inventory", Mock(return_value={"src/main.py": "pass\n"}))
     monkeypatch.setattr(clone_audit, "_run", Mock(side_effect=["", RuntimeError("fixture-secret refused")]))
@@ -102,7 +151,9 @@ def test_semantic_failure_is_incomplete_and_redacts_key(tmp_path: Path, monkeypa
         )
         == 1
     )
-    assert _report(tmp_path)["state"] == "incomplete"
+    report = _report(tmp_path)
+    assert report["state"] == "offline_complete"
+    assert report["errors"] == ["[redacted] refused"]
     assert "fixture-secret" not in (tmp_path / "audit.json").read_text()
 
 
@@ -182,3 +233,83 @@ def test_semantic_validates_native_report(
     else:
         with pytest.raises(KeyError):
             clone_audit._semantic(args, tmp_path, tmp_path, time.monotonic() + 2)
+
+
+def test_semantic_success_is_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JSCPD_SEMANTIC_API_KEY", "fixture-secret")
+    monkeypatch.setattr(clone_audit, "_run", Mock(return_value=""))
+    monkeypatch.setattr(clone_audit, "_semantic", Mock())
+    argv = ["--output", str(tmp_path), "--semantic", "--endpoint", "http://127.0.0.1:9/v1", "--model", "fixed"]
+    assert clone_audit.main(argv) == 0
+    assert _report(tmp_path)["state"] == "complete"
+
+
+def test_interrupt_kills_detector_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    processes: list[subprocess.Popen[str]] = []
+    original = subprocess.Popen.communicate
+
+    def interrupted(self: subprocess.Popen[str], timeout: float | None = None) -> tuple[str, str]:
+        if not processes:
+            processes.append(self)
+            raise KeyboardInterrupt
+        return original(self, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        clone_audit._run(
+            [sys.executable, "-c", "import time; time.sleep(30)"], Path.cwd(), time.monotonic() + 30, dict(os.environ)
+        )
+    assert processes[0].returncode == -signal.SIGKILL
+
+
+# Model-based check of the audit lifecycle: every event sequence up to the bound is replayed against an
+# independent expectation derived from the contract, not from the transition table itself.
+_TERMINAL_ON_DISK = {"failed", "offline_complete", "complete"}
+
+
+def _expected(events: tuple[clone_audit.AuditEvent, ...]) -> str | None:
+    """Contract: errors after the offline stage keep its result; interrupts and earlier errors fail."""
+    event = clone_audit.AuditEvent
+    outcome = "running"
+    for current in events:
+        if outcome in {"failed", "complete"}:
+            return None
+        offline = outcome == "offline_complete"
+        if current is event.INTERRUPTED or (current is event.ERROR and not offline):
+            outcome = "failed"
+        elif current is event.OFFLINE_PASSED and not offline:
+            outcome = "offline_complete"
+        elif current is event.SEMANTIC_PASSED and offline:
+            outcome = "complete"
+        elif current is not event.ERROR:
+            return None
+    return outcome
+
+
+def _replay(events: tuple[clone_audit.AuditEvent, ...]) -> str | None:
+    state = clone_audit.AuditState.RUNNING
+    try:
+        for current in events:
+            state = clone_audit.transition(state, current)
+    except ValueError:
+        return None
+    return state
+
+
+def test_lifecycle_matches_contract_model() -> None:
+    events = tuple(clone_audit.AuditEvent)
+    sequences: list[tuple[clone_audit.AuditEvent, ...]] = [()]
+    reached: set[str] = set()
+    for _depth in range(4):
+        sequences = [(*sequence, event) for sequence in sequences for event in events]
+        for sequence in sequences:
+            outcome = _replay(sequence)
+            assert outcome == _expected(sequence), sequence
+            if outcome is not None:
+                reached.add(outcome)
+    assert reached == _TERMINAL_ON_DISK
+    assert _replay(()) == "running"
+    for terminal in ("failed", "complete"):
+        for event in events:
+            with pytest.raises(ValueError, match="invalid audit transition"):
+                clone_audit.transition(clone_audit.AuditState(terminal), event)

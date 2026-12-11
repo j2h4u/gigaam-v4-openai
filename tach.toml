@@ -9,7 +9,7 @@ layers = ["delivery", "adapters", "application", "configuration"]
 
 [[interfaces]]
 from = ["gigaam_service.config"]
-expose = ["AUDIO", "MODEL", "RUNTIME", "SCHEDULING"]
+expose = ["AUDIO", "MODEL", "RUNTIME", "SCHEDULING", "torch_cpu_threads"]
 
 [[interfaces]]
 from = ["gigaam_service.audio_io"]
@@ -17,11 +17,23 @@ expose = ["AudioDecodeError", "UploadStorageError", "UploadTooLargeError", "deco
 
 [[interfaces]]
 from = ["gigaam_service.gigaam_adapter"]
-expose = ["BackgroundBusyError", "InferenceGate", "RequestLease", "load_engine", "transcribe"]
+expose = ["DecodeOptions", "Model", "load_engine", "transcribe"]
+
+[[interfaces]]
+from = ["gigaam_service.openai_protocol"]
+expose = ["format_result", "record_form_metrics", "requested_timecodes", "validate_form"]
+
+[[interfaces]]
+from = ["gigaam_service.scheduling"]
+expose = ["BackgroundBusyError", "InferenceGate", "RequestLease", "admit", "exceeds_dictation_upload"]
+
+[[interfaces]]
+from = ["gigaam_service.telemetry"]
+expose = ["linux_counters", "measure_stage"]
 
 [[interfaces]]
 from = ["gigaam_service.transcription"]
-expose = ["AudioDurationError", "AudioStorageError", "PCM", "PreparedPCM", "Result", "Segment", "Stage", "transcribe_audio"]
+expose = ["AudioDurationError", "PCM", "PreparedPCM", "Result", "Segment", "Stage", "transcribe_audio"]
 
 [rules]
 require_ignore_directive_reasons = "error"
@@ -30,7 +42,12 @@ unused_ignore_directives = "error"
 [[modules]]
 path = "gigaam_service.app"
 layer = "delivery"
-depends_on = ["gigaam_service.audio_io", "gigaam_service.config", "gigaam_service.gigaam_adapter", "gigaam_service.transcription"]
+depends_on = ["gigaam_service.audio_io", "gigaam_service.config", "gigaam_service.gigaam_adapter", "gigaam_service.openai_protocol", "gigaam_service.scheduling", "gigaam_service.telemetry", "gigaam_service.transcription"]
+
+[[modules]]
+path = "gigaam_service.openai_protocol"
+layer = "delivery"
+depends_on = ["gigaam_service.config", "gigaam_service.transcription"]
 
 [[modules]]
 path = "gigaam_service.transcription"
@@ -38,9 +55,19 @@ layer = "application"
 depends_on = ["gigaam_service.config"]
 
 [[modules]]
+path = "gigaam_service.scheduling"
+layer = "application"
+depends_on = ["gigaam_service.config"]
+
+[[modules]]
 path = "gigaam_service.audio_io"
 layer = "adapters"
 depends_on = ["gigaam_service.config", "gigaam_service.transcription"]
+
+[[modules]]
+path = "gigaam_service.telemetry"
+layer = "adapters"
+depends_on = []
 
 [[modules]]
 path = "gigaam_service.gigaam_adapter"

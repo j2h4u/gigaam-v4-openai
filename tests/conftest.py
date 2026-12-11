@@ -1,10 +1,5 @@
 import asyncio
-import importlib
-import logging
-import logging.handlers
-import sys
 import types
-from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -13,6 +8,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from httpx._types import HeaderTypes, RequestData, RequestFiles
+
+from gigaam_service.scheduling import InferenceGate
 
 
 class Client:
@@ -49,19 +46,32 @@ class Client:
         return self.request("POST", path, headers=headers, data=data, files=files)
 
 
+def encode_tone(path: Path) -> Path:
+    """Encode a short sine tone with the local FFmpeg; the extension selects the format."""
+
+    async def generate() -> None:
+        process = await asyncio.create_subprocess_exec(
+            "/usr/bin/ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.1", str(path)
+        )
+        assert await process.wait() == 0
+
+    asyncio.run(generate())
+    return path
+
+
+def inference_gate(client: Client) -> InferenceGate:
+    from gigaam_service.app import ServiceState
+
+    return cast(ServiceState, client.app.state.service).inference_gate
+
+
 @pytest.fixture
-def service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[tuple[types.ModuleType, Client]]:
-    from gigaam_service import gigaam_adapter
+def service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[types.ModuleType, Client]:
+    from gigaam_service import app, audio_io, gigaam_adapter
 
-    engine = types.SimpleNamespace(model=object(), _longform_vad_asset_paths=())
-    monkeypatch.setattr(gigaam_adapter, "load_engine", lambda: engine)
+    engine = types.SimpleNamespace(model=object(), _longform_vad=gigaam_adapter.LongformVad(()))
+    monkeypatch.setattr(app, "load_engine", lambda: engine)
+    monkeypatch.setattr(app, "RUNTIME", replace(app.RUNTIME, request_log_path=str(tmp_path / "requests.jsonl")))
     monkeypatch.setenv("API_KEY", "test-key")
-    monkeypatch.setattr(logging.handlers, "RotatingFileHandler", lambda *_args, **_kwargs: logging.NullHandler())
-    sys.modules.pop("gigaam_service.app", None)
-    from gigaam_service import audio_io
-
     monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, spool_directory=str(tmp_path)))
-    app = importlib.import_module("gigaam_service.app")
-
-    yield app, Client(cast(FastAPI, app.app))
-    sys.modules.pop("gigaam_service.app", None)
+    return app, Client(app.create_app())

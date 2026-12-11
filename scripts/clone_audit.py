@@ -11,13 +11,75 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
-from typing import cast
+from types import FrameType
+from typing import Final, cast
 from urllib.parse import urlsplit
 
 from scripts.check_clones import SOURCE_ROOTS
 from scripts.clone_tools import inventory, parse_jscpd
+
+
+class AuditState(StrEnum):
+    """Published audit lifecycle; `running` is the only non-terminal value on disk."""
+
+    RUNNING = "running"
+    FAILED = "failed"
+    OFFLINE_COMPLETE = "offline_complete"
+    COMPLETE = "complete"
+
+
+class AuditEvent(StrEnum):
+    OFFLINE_PASSED = "offline_passed"
+    SEMANTIC_PASSED = "semantic_passed"
+    ERROR = "error"
+    INTERRUPTED = "interrupted"
+
+
+# An error after the offline stage keeps its result; the error list carries the semantic failure.
+TRANSITIONS: Final[Mapping[tuple[AuditState, AuditEvent], AuditState]] = {
+    (AuditState.RUNNING, AuditEvent.OFFLINE_PASSED): AuditState.OFFLINE_COMPLETE,
+    (AuditState.RUNNING, AuditEvent.ERROR): AuditState.FAILED,
+    (AuditState.RUNNING, AuditEvent.INTERRUPTED): AuditState.FAILED,
+    (AuditState.OFFLINE_COMPLETE, AuditEvent.SEMANTIC_PASSED): AuditState.COMPLETE,
+    (AuditState.OFFLINE_COMPLETE, AuditEvent.ERROR): AuditState.OFFLINE_COMPLETE,
+    (AuditState.OFFLINE_COMPLETE, AuditEvent.INTERRUPTED): AuditState.FAILED,
+}
+
+
+def transition(state: AuditState, event: AuditEvent) -> AuditState:
+    try:
+        return TRANSITIONS[state, event]
+    except KeyError:
+        raise ValueError(f"invalid audit transition: {state} on {event}") from None
+
+
+class AuditTerminatedError(BaseException):
+    """SIGTERM delivered while the audit runs."""
+
+
+@dataclass
+class _Progress:
+    state: AuditState = AuditState.RUNNING
+    errors: list[str] = field(default_factory=list[str])
+
+    def advance(self, event: AuditEvent, error: str | None = None) -> None:
+        self.state = transition(self.state, event)
+        if error is not None:
+            self.errors.append(_redact(error))
+
+
+def _redact(text: str) -> str:
+    key = os.environ.get("JSCPD_SEMANTIC_API_KEY", "")
+    return text.replace(key, "[redacted]") if key else text
+
+
+def _terminate(_signum: int, _frame: FrameType | None) -> None:
+    raise AuditTerminatedError
 
 
 class AuditArgs(argparse.Namespace):
@@ -30,12 +92,18 @@ class AuditArgs(argparse.Namespace):
     roots: tuple[str, ...]
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    with suppress(ValueError):
+        return ipaddress.ip_address(host).is_loopback
+    return False
+
+
 def _endpoint(value: str) -> str:
     parsed = urlsplit(value)
     host = parsed.hostname or ""
-    loopback = host == "localhost"
-    with suppress(ValueError):
-        loopback = loopback or ipaddress.ip_address(host).is_loopback
+    loopback = _is_loopback(host)
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("endpoint must not contain credentials, query or fragment")
     if not host or (parsed.scheme != "https" and not (parsed.scheme == "http" and loopback)):
@@ -58,10 +126,12 @@ def _run(command: list[str], root: Path, deadline: float, env: dict[str, str]) -
     ) as process:
         try:
             output, _ = process.communicate(timeout=remaining)
-        except subprocess.TimeoutExpired:
+        except BaseException as error:
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
-            raise TimeoutError("total audit deadline exceeded") from None
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise TimeoutError("total audit deadline exceeded") from None
+            raise
         key = env.get("JSCPD_SEMANTIC_API_KEY", "")
         if key:
             output = output.replace(key, "[redacted]")
@@ -150,15 +220,14 @@ def _write_report(run: Path, report: dict[str, object]) -> None:
     temporary.replace(run / "audit.json")
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _arguments(argv)
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True, exist_ok=True)
+_FAILURES = (OSError, ValueError, RuntimeError, TimeoutError, KeyError, TypeError, SyntaxError)
+
+
+def _start(args: AuditArgs) -> tuple[Path, dict[str, object]]:
     run = Path(tempfile.mkdtemp(prefix="run-", dir=args.output))
-    temporary = run / "temporary"
-    temporary.mkdir()
+    (run / "temporary").mkdir()
     report: dict[str, object] = {
-        "state": "incomplete",
+        "state": AuditState.RUNNING,
         "run": str(run),
         "scope": list(args.roots),
         "semantic": args.semantic,
@@ -180,34 +249,57 @@ def main(argv: list[str] | None = None) -> int:
     pointer.symlink_to(run / "audit.json")
     pointer.replace(args.output / "audit.json")
     print(f"clone audit run: {run}", file=sys.stderr)
-    report["state"] = "failed"
+    return run, report
+
+
+def _execute(args: AuditArgs, run: Path, report: dict[str, object], progress: _Progress) -> None:
+    _validate(args)
+    report["endpoint"] = args.endpoint
+    deadline = time.monotonic() + args.timeout
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import sys; from pathlib import Path; from scripts.clone_tools import analyze; "
+            "analyze(Path.cwd(), tuple(sys.argv[2:]), Path(sys.argv[1]))"
+        ),
+        str(run / "offline"),
+        *args.roots,
+    ]
+    _run(command, Path.cwd(), deadline, dict(os.environ, TMPDIR=str(run / "temporary")))
+    progress.advance(AuditEvent.OFFLINE_PASSED)
+    if args.semantic:
+        _semantic(args, Path.cwd(), run, deadline)
+        progress.advance(AuditEvent.SEMANTIC_PASSED)
+
+
+def _finish(run: Path, report: dict[str, object], progress: _Progress) -> None:
     try:
-        _validate(args)
-        report["endpoint"] = args.endpoint
-        deadline = time.monotonic() + args.timeout
-        command = [
-            sys.executable,
-            "-c",
-            (
-                "import sys; from pathlib import Path; from scripts.clone_tools import analyze; "
-                "analyze(Path.cwd(), tuple(sys.argv[2:]), Path(sys.argv[1]))"
-            ),
-            str(run / "offline"),
-            *args.roots,
-        ]
-        _run(command, Path.cwd(), deadline, dict(os.environ, TMPDIR=str(temporary)))
-        report["state"] = "incomplete"
-        if args.semantic:
-            _semantic(args, Path.cwd(), run, deadline)
-        report["state"] = "complete"
-    except (OSError, ValueError, RuntimeError, TimeoutError, KeyError, TypeError, SyntaxError) as error:
-        key = os.environ.get("JSCPD_SEMANTIC_API_KEY", "")
-        report["errors"] = [str(error).replace(key, "[redacted]") if key else str(error)]
+        shutil.rmtree(run / "temporary")
+    except OSError as error:
+        progress.errors.append(_redact(f"cleanup: {error}"))
+    _write_report(run, {**report, "state": progress.state, "errors": progress.errors})
+    print(f"clone audit {progress.state}", file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _arguments(argv)
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True, exist_ok=True)
+    run, report = _start(args)
+    progress = _Progress()
+    previous = signal.signal(signal.SIGTERM, _terminate)
+    try:
+        _execute(args, run, report, progress)
+    except _FAILURES as error:
+        progress.advance(AuditEvent.ERROR, str(error))
+    except BaseException as error:
+        progress.advance(AuditEvent.INTERRUPTED, str(error) or type(error).__name__)
+        raise
     finally:
-        shutil.rmtree(temporary)
-    _write_report(run, report)
-    print(f"clone audit {report['state']}", file=sys.stderr)
-    return 0 if report["state"] == "complete" else 1
+        signal.signal(signal.SIGTERM, previous)
+        _finish(run, report, progress)
+    return 0 if progress.state is not AuditState.FAILED and not progress.errors else 1
 
 
 if __name__ == "__main__":
