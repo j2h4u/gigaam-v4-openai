@@ -73,6 +73,7 @@ class SchedulingConfig:
     transcription_workers: int = 8
     direct_seconds: int = 30
     segment_seconds: int = 60
+    adaptive_preferred_start_seconds: int = 25
     window_seconds: int = 120
     window_edge_seconds: int = 3
     merge_gap_seconds: float = 2.0
