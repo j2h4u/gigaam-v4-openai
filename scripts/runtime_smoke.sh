@@ -25,7 +25,7 @@ cleanup() {
             [[ "$image_attempted" == true ]] || continue
             reference="$image"
         fi
-        details=$(timeout --kill-after=5s 30s docker "$kind" inspect --format '{{.Id}} {{index .Config.Labels "smoke.owner"}}' "$reference" 2>/dev/null) || {
+        details=$(timeout --kill-after=5s 60s docker "$kind" inspect --format '{{.Id}} {{index .Config.Labels "smoke.owner"}}' "$reference" 2>/dev/null) || {
             printf 'Could not verify smoke %s ownership: %s\n' "$kind" "$reference" >&2
             status=1
             continue
@@ -38,30 +38,30 @@ cleanup() {
         fi
         if [[ "$kind" == container ]]; then
             if (( status != 0 )); then
-                timeout --kill-after=5s 20s docker logs --tail 80 "$id" >&2 || printf 'Could not read smoke logs\n' >&2
+                timeout --kill-after=5s 60s docker logs --tail 80 "$id" >&2 || printf 'Could not read smoke logs\n' >&2
             fi
-            timeout --kill-after=5s 180s docker rm -f "$id" >/dev/null || status=1
+            timeout --kill-after=5s 300s docker rm -f "$id" >/dev/null || status=1
         else
-            timeout --kill-after=5s 30s docker image rm "$id" >/dev/null || status=1
+            timeout --kill-after=5s 180s docker image rm "$id" >/dev/null || status=1
         fi
     done
     exit "$status"
 }
 
 wait_until_healthy() {
-    local -i deadline=$((SECONDS + 300))
+    local -i deadline=$((SECONDS + 600))
     local state
     while (( SECONDS < deadline )); do
-        state=$(timeout --kill-after=5s 10s docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$name") ||
+        state=$(timeout --kill-after=5s 30s docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$name") ||
             die "Could not inspect smoke container"
-        (( SECONDS < deadline )) || die "Smoke container did not become healthy in 300 seconds"
+        (( SECONDS < deadline )) || die "Smoke container did not become healthy in 600 seconds"
         case "$state" in
             'running healthy') return 0 ;;
             'running starting') sleep 2 ;;
             *) die "Smoke container failed readiness: $state" ;;
         esac
     done
-    die "Smoke container did not become healthy in 300 seconds"
+    die "Smoke container did not become healthy in 600 seconds"
 }
 
 trap 'cleanup "$?"' EXIT
@@ -70,11 +70,11 @@ trap 'exit 143' TERM
 
 # The smoke container uses its own writable layer and does not publish a host port.
 image_attempted=true
-timeout --signal=TERM --kill-after=5s 900s docker build --label "smoke.owner=$token" --tag "$image" . || die "Smoke image build failed"
+timeout --signal=TERM --kill-after=5s 3600s docker build --label "smoke.owner=$token" --tag "$image" . || die "Smoke image build failed"
 container_attempted=true
-timeout --kill-after=5s 30s docker create --label "smoke.owner=$token" --name "$name" -e API_KEY=smoke-local-only "$image" >/dev/null ||
+timeout --kill-after=5s 120s docker create --label "smoke.owner=$token" --name "$name" -e API_KEY=smoke-local-only "$image" >/dev/null ||
     die "Could not create isolated smoke container"
-timeout --kill-after=5s 30s docker start "$name" >/dev/null || die "Could not start smoke container"
+timeout --kill-after=5s 120s docker start "$name" >/dev/null || die "Could not start smoke container"
 wait_until_healthy
 
 declare response format

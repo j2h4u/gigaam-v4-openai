@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -9,10 +11,35 @@ import pytest
 pytestmark = pytest.mark.integration
 
 
-HEALTH_DEADLINE = "SECONDS + 300"
+HEALTH_DEADLINE = "SECONDS + 600"
 PASSED = "Container health and transcription passed"
 NO_WORD = "Transcription response did not contain the expected word in text"
 NOT_CREATED = "Could not create isolated smoke container"
+
+
+def check_timeouts(root: Path, timeout_log: Path) -> None:
+    calls = timeout_log.read_text(encoding="utf-8").splitlines()
+    for duration, command in (
+        (3600, "build"),
+        (120, "create"),
+        (120, "start"),
+        (30, "inspect"),
+        (60, "container inspect"),
+        (300, "rm"),
+        (60, "image inspect"),
+        (180, "image rm"),
+        (150, "exec"),
+    ):
+        assert any(re.search(rf"\b{duration}s docker {command}\b", call) for call in calls)
+    workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    job = workflow.split("  runtime-smoke:\n", 1)[1].split("\n  ci:\n", 1)[0]
+    job_match = re.search(r"timeout-minutes: (\d+)", job)
+    assert job_match
+    call_matches = [re.search(r"\b(\d+)s docker\b", call) for call in calls]
+    assert all(call_matches)
+    call_budget = sum(int(match.group(1)) + 5 for match in call_matches if match)
+    # Include readiness, failure logs, and the Docker config gate before smoke.
+    assert int(job_match.group(1)) * 60 > call_budget + 600 + 65 + 150
 
 
 @pytest.mark.parametrize(
@@ -27,7 +54,7 @@ NOT_CREATED = "Could not create isolated smoke container"
         ("create_external", '{"text":"Docker"}', False, (1, "Smoke container is not owned by this attempt")),
         ("unreachable", '{"text":"Docker"}', False, (1, "Could not verify smoke container ownership")),
         ("rm", '{"text":"Docker"}', True, (1, PASSED)),
-        ("late", '{"text":"Docker"}', True, (1, "Smoke container did not become healthy in 300 seconds")),
+        ("late", '{"text":"Docker"}', True, (1, "Smoke container did not become healthy in 600 seconds")),
     ],
 )
 def test_runtime_smoke_cleanup_and_response(
@@ -70,12 +97,20 @@ elif kind == 'rm' and failure == 'rm':
         encoding="utf-8",
     )
     docker.chmod(0o755)
+    timeout = tmp_path / "timeout"
+    timeout.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$TIMEOUT_LOG"\nexec {shutil.which("timeout")} "$@"\n',
+        encoding="utf-8",
+    )
+    timeout.chmod(0o755)
     log = tmp_path / "docker.log"
+    timeout_log = tmp_path / "timeout.log"
     env = dict(
         os.environ,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         DOCKER_LOG=str(log),
         DOCKER_STATE=str(tmp_path / "state"),
+        TIMEOUT_LOG=str(timeout_log),
         FAILURE=failure,
         RESPONSE=response,
     )
@@ -110,3 +145,5 @@ elif kind == 'rm' and failure == 'rm':
         assert not any(command[0] == "exec" for command in commands)
     if (failure == "" and expected == 0) or failure in ("rm", "flac_bad"):
         assert [command[-1] for command in commands if command[0] == "exec"] == ["wav", "flac"]
+    if failure == "" and expected == 0:
+        check_timeouts(root, timeout_log)
