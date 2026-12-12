@@ -230,8 +230,7 @@ def test_vad_boundaries_merge_pad_and_split(service: object, monkeypatch: pytest
         cast(adapter.ModelModule, module),
         cast(adapter.Vad, vad),
         torch.zeros(45 * adapter.AUDIO.sample_rate),
-        {},
-        unmeasured,
+        adapter.DecodeOptions(False, {}, unmeasured, True),
     )
     assert calls == [(0.0, 35.0), (35.5, 40.0)]
     assert result == [(0.0, 20.0), (20.0, 40.2)]

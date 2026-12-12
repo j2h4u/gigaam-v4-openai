@@ -166,6 +166,7 @@ class DecodeOptions:
     measure_stage: Stage
     interactive: bool
     disconnected: threading.Event = field(default_factory=threading.Event)
+    adaptive: bool = False
 
     def check_connected(self) -> None:
         if self.disconnected.is_set():
@@ -229,6 +230,94 @@ def _window_advance(boundaries: list[tuple[float, float]], window_samples: int, 
     )
 
 
+def _adaptive_window(
+    boundaries: tuple[tuple[int, int], ...], window_samples: int, final: bool
+) -> tuple[tuple[tuple[int, int], ...], int | None]:
+    if final:
+        return boundaries, None
+    edge = window_samples - SCHEDULING.window_edge_seconds * AUDIO.sample_rate
+    for index, (start, end) in enumerate(boundaries):
+        if end > edge:
+            return boundaries[:index], min(edge, start)
+    return boundaries, edge
+
+
+def _adaptive_groups(speech: Sequence[tuple[float, float]], window_samples: int) -> tuple[tuple[int, int], ...]:
+    samples = tuple((round(start * AUDIO.sample_rate), round(end * AUDIO.sample_rate)) for start, end in speech)
+    gap = round(SCHEDULING.merge_gap_seconds * AUDIO.sample_rate)
+    pad = round(SCHEDULING.vad_pad_seconds * AUDIO.sample_rate)
+    groups: list[tuple[int, int]] = []
+    for start, end in samples:
+        if groups and start - groups[-1][1] <= gap:
+            groups[-1] = (groups[-1][0], end)
+        else:
+            groups.append((start, end))
+    return tuple((max(0, start - pad), min(window_samples, end + pad)) for start, end in groups)
+
+
+def _adaptive_probability_cut(start: int, end: int, probs: Sequence[float], step_sec: float, margin: int) -> int:
+    lower = start + SCHEDULING.adaptive_preferred_start_seconds * AUDIO.sample_rate
+    upper = min(start + SCHEDULING.segment_seconds * AUDIO.sample_rate, end - margin)
+    target = start + SCHEDULING.direct_seconds * AUDIO.sample_rate
+    candidates = (
+        (prob, abs(sample - target), sample)
+        for index, prob in enumerate(probs)
+        if lower <= (sample := round(index * step_sec * AUDIO.sample_rate)) <= upper
+    )
+    return min(candidates)[2]
+
+
+def _adaptive_natural_cut(start: int, end: int, candidates: Sequence[tuple[int, int]]) -> int | None:
+    rate = AUDIO.sample_rate
+    direct = SCHEDULING.direct_seconds * rate
+    limit = SCHEDULING.segment_seconds * rate
+    preferred_start = SCHEDULING.adaptive_preferred_start_seconds * rate
+    preferred = [(length, mid) for length, mid in candidates if preferred_start <= mid - start <= direct]
+    if preferred:
+        return max(preferred)[1]
+    later = [mid for _, mid in candidates if direct < mid - start <= limit]
+    if later:
+        return min(later)
+    if end - start <= limit:
+        return None
+    margin = round(SCHEDULING.vad_split_margin_fraction * limit)
+    earlier = [mid for _, mid in candidates if margin <= mid - start < preferred_start]
+    return max(earlier, default=None)
+
+
+def _adaptive_cut(
+    start: int, end: int, pauses: Sequence[tuple[int, int]], probs: Sequence[float], step_sec: float
+) -> int:
+    rate = AUDIO.sample_rate
+    direct = SCHEDULING.direct_seconds * rate
+    limit = SCHEDULING.segment_seconds * rate
+    margin = round(SCHEDULING.vad_split_margin_fraction * limit)
+    if end - start <= direct:
+        return end
+    candidates = [(right - left, (left + right) // 2) for left, right in pauses if right > left]
+    candidates = [(length, mid) for length, mid in candidates if start < mid <= end - margin]
+    natural = _adaptive_natural_cut(start, end, candidates)
+    if natural is not None:
+        return natural
+    if end - start <= limit:
+        return end
+    return _adaptive_probability_cut(start, end, probs, step_sec, margin)
+
+
+def _adaptive_boundaries(
+    speech: Sequence[tuple[float, float]], probs: Sequence[float], step_sec: float, window_samples: int
+) -> tuple[tuple[int, int], ...]:
+    samples = tuple((round(start * AUDIO.sample_rate), round(end * AUDIO.sample_rate)) for start, end in speech)
+    pauses = tuple((left[1], right[0]) for left, right in pairwise(samples))
+    boundaries: list[tuple[int, int]] = []
+    for start, end in _adaptive_groups(speech, window_samples):
+        while start < end:
+            cut = _adaptive_cut(start, end, pauses, probs, step_sec)
+            boundaries.append((start, cut))
+            start = cut
+    return tuple(boundaries)
+
+
 def _vad_groups(segments: list[tuple[float, float]]) -> list[tuple[int, int]]:
     groups: list[tuple[int, int]] = []
     merge_limit = SCHEDULING.merge_gap_seconds + SCHEDULING.vad_boundary_tolerance_seconds
@@ -263,13 +352,16 @@ def _vad_group_boundaries(
 
 
 def _vad_boundaries(
-    module: ModelModule, vad: Vad, waveform: torch.Tensor, metrics: dict[str, object], measure_stage: Stage
-) -> list[tuple[float, float]]:
+    module: ModelModule, vad: Vad, waveform: torch.Tensor, options: DecodeOptions
+) -> list[tuple[float, float]] | tuple[tuple[int, int], ...]:
+    metrics, measure_stage = options.metrics, options.measure_stage
     with measure_stage(metrics, "vad_neural_network"):
         probs = cast(Sequence[float], vad.speech_probs(waveform, SCHEDULING.vad_batch_size).numpy())
     with measure_stage(metrics, "vad_boundaries"):
         duration = waveform.numel() / AUDIO.sample_rate
         speech = module.speech_timestamps(probs, vad.step_sec, duration)
+        if options.adaptive:
+            return _adaptive_boundaries(speech, probs, vad.step_sec, waveform.numel())
         limit = (
             SCHEDULING.segment_seconds
             - max(2 * SCHEDULING.vad_pad_seconds, SCHEDULING.merge_gap_seconds)
@@ -349,20 +441,30 @@ def transcribe(
             measure_stage(metrics, "vad_segment_audio"),
         ):
             options.check_connected()
-            boundaries = _vad_boundaries(module, vad, waveform, metrics, measure_stage)
-        advance = _window_advance(boundaries, window_samples, position + window_samples == samples)
-        for start, end in boundaries:
+            planned = _vad_boundaries(module, vad, waveform, options)
+        final = position + window_samples == samples
+        if options.adaptive:
+            boundaries, advance = _adaptive_window(cast(tuple[tuple[int, int], ...], planned), window_samples, final)
+        else:
+            fixed = cast(list[tuple[float, float]], planned)
+            advance = _window_advance(fixed, window_samples, final)
+            boundaries = tuple(
+                (round(start * AUDIO.sample_rate), round(end * AUDIO.sample_rate)) for start, end in fixed
+            )
+        for first, end in boundaries:
             options.check_connected()
-            first = round(start * AUDIO.sample_rate)
             result.append(
                 _decode(
                     engine,
                     inference_gate,
-                    waveform[first : round(end * AUDIO.sample_rate)],
+                    waveform[first:end],
                     position + first,
                     options,
                 )
             )
+        options.check_connected()
+        if advance is None:
+            advance = window_samples
         if advance <= 0:
             raise RuntimeError("GigaAM segmentation did not advance")
         position += advance
