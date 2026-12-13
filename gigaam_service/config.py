@@ -72,7 +72,8 @@ class SchedulingConfig:
     retry_after_seconds: int = 60
     transcription_workers: int = 8
     direct_seconds: int = 30
-    segment_seconds: int = 50
+    segment_seconds: int = 30
+    adaptive_segment_seconds: int = 50
     adaptive_preferred_start_seconds: int = 25
     window_seconds: int = 120
     window_edge_seconds: int = 3

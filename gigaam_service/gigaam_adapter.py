@@ -257,7 +257,7 @@ def _adaptive_groups(speech: Sequence[tuple[float, float]], window_samples: int)
 
 def _adaptive_probability_cut(start: int, end: int, probs: Sequence[float], step_sec: float, margin: int) -> int:
     lower = start + SCHEDULING.adaptive_preferred_start_seconds * AUDIO.sample_rate
-    upper = min(start + SCHEDULING.segment_seconds * AUDIO.sample_rate, end - margin)
+    upper = min(start + SCHEDULING.adaptive_segment_seconds * AUDIO.sample_rate, end - margin)
     target = start + SCHEDULING.direct_seconds * AUDIO.sample_rate
     candidates = (
         (prob, abs(sample - target), sample)
@@ -270,7 +270,7 @@ def _adaptive_probability_cut(start: int, end: int, probs: Sequence[float], step
 def _adaptive_natural_cut(start: int, end: int, candidates: Sequence[tuple[int, int]]) -> int | None:
     rate = AUDIO.sample_rate
     direct = SCHEDULING.direct_seconds * rate
-    limit = SCHEDULING.segment_seconds * rate
+    limit = SCHEDULING.adaptive_segment_seconds * rate
     preferred_start = SCHEDULING.adaptive_preferred_start_seconds * rate
     preferred = [(length, mid) for length, mid in candidates if preferred_start <= mid - start <= direct]
     if preferred:
@@ -290,7 +290,7 @@ def _adaptive_cut(
 ) -> int:
     rate = AUDIO.sample_rate
     direct = SCHEDULING.direct_seconds * rate
-    limit = SCHEDULING.segment_seconds * rate
+    limit = SCHEDULING.adaptive_segment_seconds * rate
     margin = round(SCHEDULING.vad_split_margin_fraction * limit)
     if end - start <= direct:
         return end
