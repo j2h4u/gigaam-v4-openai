@@ -95,3 +95,9 @@ def test_vad_group_boundaries(
         replace(adapter.SCHEDULING, vad_pad_seconds=0.5, segment_seconds=10, vad_boundary_tolerance_seconds=0.0),
     )
     assert adapter._vad_group_boundaries(segments, group, duration) == boundaries
+
+
+def test_default_segment_limit() -> None:
+    assert adapter.SCHEDULING.direct_seconds == 30
+    assert adapter.SCHEDULING.segment_seconds == 50
+    assert adapter._vad_group_boundaries([(0.0, 49.8)], (0, 0), 50.0) == [(0.0, 50.0)]
