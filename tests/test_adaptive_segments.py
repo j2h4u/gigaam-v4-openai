@@ -53,7 +53,7 @@ def test_pause_midpoint_sample_edges(midpoint: float, expected_cut: int) -> None
 
 @pytest.mark.parametrize(
     ("minima", "expected"),
-    [([25, 35], 250), ([29, 31], 290), ([26, 30, 34], 300), ([54], 540)],
+    [([25, 35], 250), ([29, 31], 290), ([26, 30, 34], 300), ([45], 450)],
 )
 def test_forced_grid_minimum_ties_and_tail(minima: list[int], expected: int) -> None:
     probs = [0.9] * 66
@@ -63,11 +63,11 @@ def test_forced_grid_minimum_ties_and_tail(minima: list[int], expected: int) -> 
     assert result == ((0, expected), (expected, 650))
 
 
-@pytest.mark.parametrize(("midpoint", "expected"), [(58.9, 589), (59.0, 590), (59.1, 300)])
-def test_six_second_tail_sample_edges(midpoint: float, expected: int) -> None:
-    speech = [(0.0, midpoint - 0.1), (midpoint + 0.1, 65.0)]
-    result = adapter._adaptive_boundaries(speech, [0.5] * 66, 1.0, 650)
-    assert result == ((0, expected), (expected, 650))
+@pytest.mark.parametrize(("midpoint", "expected"), [(49.9, 499), (50.0, 500), (50.1, 300)])
+def test_five_second_tail_sample_edges(midpoint: float, expected: int) -> None:
+    speech = [(0.0, midpoint - 0.1), (midpoint + 0.1, 55.0)]
+    result = adapter._adaptive_boundaries(speech, [0.5] * 56, 1.0, 550)
+    assert result == ((0, expected), (expected, 550))
 
 
 def test_continuous_speech_has_no_synthetic_pause_and_hard_cap() -> None:
