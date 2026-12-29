@@ -203,7 +203,7 @@ def open_pcm_spool(memory_limit: int) -> Iterator[DiskCheckedSpool]:
         yield spool
 
 
-def write_pcm(chunks: Iterable[bytes], spool: DiskCheckedSpool) -> int:
+def write_pcm(chunks: Iterable[bytes | memoryview], spool: DiskCheckedSpool) -> int:
     total_bytes = 0
     max_pcm_bytes = AUDIO.max_duration_seconds * AUDIO.pcm_bytes_per_second
     try:
@@ -252,7 +252,9 @@ def pcm_chunks(container: InputContainer, metrics: dict[str, object]) -> Iterato
         yield from resampler.resample(None)
 
 
-def timeline_chunks(frames: Iterable[av.AudioFrame], metrics: dict[str, object], started: float) -> Iterator[bytes]:
+def timeline_chunks(
+    frames: Iterable[av.AudioFrame], metrics: dict[str, object], started: float
+) -> Iterator[bytes | memoryview]:
     expected = None
     for frame in frames:
         position = round(frame.pts * frame.time_base * AUDIO.sample_rate) if frame.pts is not None else None
@@ -267,7 +269,7 @@ def timeline_chunks(frames: Iterable[av.AudioFrame], metrics: dict[str, object],
         for offset in range(0, len(data), AUDIO.decoder_chunk_bytes):
             if "audio_first_pcm_seconds" not in metrics:
                 metrics["audio_first_pcm_seconds"] = round(time.perf_counter() - started, 6)
-            yield bytes(data[offset : offset + AUDIO.decoder_chunk_bytes])
+            yield data[offset : offset + AUDIO.decoder_chunk_bytes]
 
 
 def spool_pyav_pcm(file: BinaryIO, metrics: dict[str, object], stack: ExitStack, started: float) -> PreparedPCM:
@@ -314,6 +316,7 @@ def decode_pcm(upload: UploadFile, metrics: dict[str, object]) -> Iterator[Prepa
     with ExitStack() as stack:
         try:
             prepared = spool_pyav_pcm(file, metrics, stack, started)
+            file.close()
         finally:
             metrics["audio_decode_seconds"] = round(time.perf_counter() - started, 6)
         yield prepared

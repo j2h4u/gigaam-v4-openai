@@ -78,7 +78,6 @@ def test_adaptive_transcribe_continuous_audio_and_word_timestamps(monkeypatch: p
         pytest.fail("adaptive mode must not use synthetic pre-split VAD intervals")
 
     monkeypatch.setattr(types, "_min_prob_cuts", unexpected_cuts, raising=False)
-    tokenizer = SimpleNamespace(model=SimpleNamespace(encode=lambda _text: [1]))
 
     def decode_head(*args: object) -> list[tuple[str, list[SimpleNamespace]]]:
         length = int(cast(torch.Tensor, args[4])[0])
@@ -87,7 +86,7 @@ def test_adaptive_transcribe_continuous_audio_and_word_timestamps(monkeypatch: p
     network = SimpleNamespace(
         _device="cpu",
         heads={"e2e": object()},
-        decodings={"e2e": SimpleNamespace(tokenizer=tokenizer)},
+        decodings={"e2e": object()},
         forward=lambda waveform, lengths: (waveform, lengths),
         _decode_head=decode_head,
     )
