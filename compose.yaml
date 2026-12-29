@@ -5,6 +5,7 @@ services:
     container_name: gigaam-v4-openai
     build: .
     restart: unless-stopped
+    init: true
     stop_grace_period: 20m
     ports:
       - "0.0.0.0:8092:8000"
