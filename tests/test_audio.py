@@ -419,7 +419,7 @@ def test_upload_close_finishes_under_cancelled_anyio_scope() -> None:
     [
         b"--x\r\nContent-Disposition form-data\r\n\r\na\r\n--x--\r\n",
         b"--y\r\n\r\na\r\n--x--\r\n",
-        b"garbage\r\n--x--\r\n",
+        b"garbage",
     ],
 )
 def test_malformed_multipart_is_rejected_by_starlette_parser(body: bytes) -> None:

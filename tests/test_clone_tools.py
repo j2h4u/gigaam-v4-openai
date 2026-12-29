@@ -42,7 +42,7 @@ def jscpd_report() -> dict[str, object]:
 def pyscn_report() -> dict[str, object]:
     return {
         "schema_version": 2,
-        "version": "1.33.4",
+        "version": "1.34.0",
         "clone": {
             "success": True,
             "clones": [],
