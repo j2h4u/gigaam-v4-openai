@@ -11,11 +11,49 @@ from gigaam_service.scheduling import InferenceGate, RequestLease
 
 
 def scope() -> Scope:
-    return {"type": "http", "method": "GET", "path": "/health", "headers": []}
+    return {"type": "http", "method": "GET", "path": "/v1/models", "headers": []}
 
 
 async def receive() -> Message:
     return {"type": "http.request", "body": b"", "more_body": False}
+
+
+@pytest.mark.parametrize("case", ["success", "status", "exception", "send_failure", "incomplete", "post"])
+def test_health_logging(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    events: list[dict[str, object]] = []
+    headers: list[tuple[bytes, bytes]] = []
+    monkeypatch.setattr(
+        request_log, "info", lambda message: events.append(cast(dict[str, object], json.loads(message)))
+    )
+
+    async def inner(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 503 if case == "status" else 200, "headers": []})
+        if case != "incomplete":
+            await send({"type": "http.response.body", "body": b"ok"})
+        if case == "exception":
+            raise RuntimeError("after response")
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            headers.extend(cast(list[tuple[bytes, bytes]], message["headers"]))
+        elif case == "send_failure":
+            raise OSError("send failed")
+
+    async def run() -> None:
+        request_scope = {**scope(), "path": "/health", "method": "POST" if case == "post" else "GET"}
+        middleware = RequestLogMiddleware(inner)
+        if case in {"exception", "send_failure"}:
+            with pytest.raises((RuntimeError, OSError)):
+                await middleware(request_scope, receive, send)
+        else:
+            await middleware(request_scope, receive, send)
+
+    asyncio.run(run())
+    assert any(name == b"x-request-id" for name, _ in headers)
+    assert len(events) == (0 if case == "success" else 1)
+    if events:
+        assert (b"x-request-id", cast(str, events[0]["request_id"]).encode()) in headers
+        assert events[0].get("send_failed", False) is (case == "send_failure")
 
 
 def test_slow_log_does_not_block_other_response_and_releases_lease(monkeypatch: pytest.MonkeyPatch) -> None:

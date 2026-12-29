@@ -39,6 +39,7 @@ def test_direct_pcm_and_truncated_wav() -> None:
     metrics: dict[str, object] = {}
     upload = UploadFile(file=io.BytesIO(wav_bytes(data)))
     with audio_io.decode_pcm(upload, metrics) as source:
+        assert not upload.file.closed
         assert isinstance(source, PreparedPCM)
         assert source.samples == 100
         assert source.pcm.read() == data
@@ -457,7 +458,7 @@ def test_pyav_streams_upload_and_flushes_resampler() -> None:
     with audio_io.decode_pcm(UploadFile(file=upload), metrics) as prepared:
         assert prepared.samples == 160
         assert len(prepared.pcm.read()) == 320
-    assert not upload.closed
+    assert upload.closed
     assert metrics["pyav_runs"] == 1
     assert metrics["audio_path"] == "pyav_pcm"
     assert metrics["pcm_source"] == "decoded"
@@ -525,6 +526,32 @@ def test_large_timestamp_gap_uses_bounded_chunks(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, max_duration_seconds=1))
     with audio_io.open_pcm_spool(1024) as spool, pytest.raises(transcription.AudioDurationError):
         audio_io.write_pcm(chunks, spool)
+
+
+def test_timeline_writes_frame_buffer_without_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(audio_io, "AUDIO", replace(audio_io.AUDIO, decoder_chunk_bytes=4))
+    frame = av.AudioFrame(format="s16", layout="mono", samples=3)
+    frame.planes[0].update(b"\x01\x02\x03\x04\x05\x06" + bytes(frame.planes[0].buffer_size - 6))
+    chunks = list(audio_io.timeline_chunks([frame], {}, 0))
+    assert all(isinstance(chunk, memoryview) for chunk in chunks)
+    with audio_io.open_pcm_spool(1024) as spool:
+        assert audio_io.write_pcm(chunks, spool) == 3
+        assert spool.read() == b"\x01\x02\x03\x04\x05\x06"
+
+
+def test_rolled_upload_closes_before_recognition() -> None:
+    with tempfile.SpooledTemporaryFile(max_size=1) as upload:
+        upload.write(wav_bytes(b"\x01\x00" * 320, rate=8000))
+        assert not audio_io.in_memory(upload)
+
+        def recognize(prepared: PreparedPCM) -> list[Segment]:
+            assert upload.closed
+            assert len(prepared.pcm.read()) == prepared.samples * 2
+            return []
+
+        transcription.transcribe_audio(
+            {}, lambda: audio_io.decode_pcm(UploadFile(file=cast(BinaryIO, upload)), {}), recognize
+        )
 
 
 def test_matroska_gap_preserves_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
