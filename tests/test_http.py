@@ -7,7 +7,7 @@ import threading
 import types
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -181,6 +181,41 @@ def test_reject_bad_request_and_length(service: tuple[types.ModuleType, Client])
     assert missing_boundary.json()["error"]["message"] == "Invalid multipart form"
     assert client.post(PATH, headers={**AUTH, "Content-Length": "bad"}).status_code == 400
     assert client.post(PATH, headers={**AUTH, "Content-Length": str(12 * 1024**3 + 1)}).status_code == 413
+
+
+def test_multipart_preamble_with_and_without_audio(
+    service: tuple[types.ModuleType, Client], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client = service
+    calls: list[bool] = []
+    from gigaam_service.audio_io import decode_pcm
+
+    def decode(upload: UploadFile, metrics: dict[str, object]) -> AbstractContextManager[PreparedPCM]:
+        calls.append(True)
+        return decode_pcm(upload, metrics)
+
+    monkeypatch.setattr(app, "decode_pcm", decode)
+    monkeypatch.setattr(app, "recognize", lambda *_args: [])
+    valid = (
+        b'--x\r\nContent-Disposition: form-data; name="model"\r\n\r\ngigaam-v4\r\n'
+        b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n\r\n'
+        + wav_audio(16000, 1, 320)
+        + b"\r\n--x--\r\n"
+    )
+
+    async def send(body: bytes) -> httpx.Response:
+        transport = httpx.ASGITransport(app=cast(ASGIApp, client.app))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            return await http.post(
+                PATH, headers={**AUTH, "Content-Type": "multipart/form-data; boundary=x"}, content=body
+            )
+
+    empty = asyncio.run(send(b"garbage\r\n--x--\r\n"))
+    assert empty.status_code == 400
+    assert empty.json()["error"]["message"] == "An audio file is required"
+    assert not calls
+    assert asyncio.run(send(b"garbage\r\n" + valid)).status_code == 200
+    assert calls == [True]
 
 
 def test_response_formats_and_timestamps(
