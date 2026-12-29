@@ -98,7 +98,7 @@ def test_optional_form_variations_are_ignored_and_logged(
     assert response.json() == {"text": "hello world"}
     request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
     assert request["request_id"] == response.headers["X-Request-ID"]
-    assert request["metrics_version"] == 9
+    assert request["metrics_version"] == 10
     assert cast(float, request["worker_await_seconds"]) == pytest.approx(
         sum(cast(float, request[name]) for name in ("worker_queue_seconds", "worker_seconds", "worker_resume_seconds")),
         abs=0.000003,
@@ -543,7 +543,7 @@ def test_truncated_flac_returns_sanitized_decode_error(
     assert response.status_code == 400
     assert response.json()["error"]["message"] == "Unable to decode audio"
     request = cast(dict[str, object], json.loads(caplog.records[-1].getMessage()))
-    assert request["metrics_version"] == 9
+    assert request["metrics_version"] == 10
     assert request["pyav_runs"] == 1
     assert request["decoder_error_stage"] == "decode"
     assert isinstance(request["decoder_error_class"], str)

@@ -87,26 +87,14 @@ class WordItem(Protocol):
     end: float
 
 
-class TokenizerModel(Protocol):
-    def encode(self, text: str) -> list[int]: ...
-
-
-class Tokenizer(Protocol):
-    model: TokenizerModel
-
-
-class Decoding(Protocol):
-    tokenizer: Tokenizer
-
-
 class Network(Protocol):
     heads: dict[str, object]
-    decodings: dict[str, Decoding]
+    decodings: dict[str, object]
     _device: object
 
     def forward(self, waveform: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]: ...
     def _decode_head(
-        self, *_args: *tuple[object, Decoding, torch.Tensor, torch.Tensor, torch.Tensor, bool]
+        self, *_args: *tuple[object, object, torch.Tensor, torch.Tensor, torch.Tensor, bool]
     ) -> list[tuple[str, list[WordItem] | None]]: ...
 
 
@@ -154,7 +142,7 @@ def _accumulate(metrics: dict[str, object], name: str, amount: float) -> None:
 
 def _pcm_to_tensor(pcm: bytes, metrics: dict[str, object], measure_stage: Stage, name: str) -> torch.Tensor:
     with measure_stage(metrics, name):
-        return torch.frombuffer(bytearray(pcm), dtype=torch.int16).float() / 32768
+        return torch.frombuffer(bytearray(pcm), dtype=torch.int16).float().div_(32768)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +185,6 @@ def _decode(engine: Model, lock: InferenceHold, waveform: torch.Tensor, start: i
                 options.words,
             )[0]
         _accumulate(metrics, "inference_seconds", time.perf_counter() - started)
-        _accumulate(metrics, "output_text_tokens", len(engine.model.decodings["e2e"].tokenizer.model.encode(text)))
     _accumulate(metrics, "asr_audio_seconds", waveform.numel() / AUDIO.sample_rate)
     offset = start / AUDIO.sample_rate
     return {

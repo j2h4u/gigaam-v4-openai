@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
+from http import HTTPStatus
 from logging.handlers import RotatingFileHandler
 from typing import cast
 
@@ -173,6 +174,17 @@ def request_event(
     )
 
 
+def quiet_health(request: Request, status: int, completed: bool, finished: float | None, failed: bool) -> bool:
+    return (
+        request.method == "GET"
+        and get_route_path(request.scope) == "/health"
+        and HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES
+        and completed
+        and finished is not None
+        and not failed
+    )
+
+
 class RequestLogMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -191,6 +203,7 @@ class RequestLogMiddleware:
         counters_before = linux_counters() if get_route_path(scope) == TRANSCRIPTIONS else {}
         status = 500
         finished: float | None = None
+        completed = False
 
         async def send_response(message: Message) -> None:
             nonlocal status, finished
@@ -208,11 +221,13 @@ class RequestLogMiddleware:
 
         try:
             await self.app(scope, receive, send_response)
+            completed = True
         finally:
-            elapsed = (finished if finished is not None else time.perf_counter()) - started
-            event = request_event(request, request_id, status, elapsed, counters_before)
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(request_log.info, event, limiter=self.log_workers)
+            if not quiet_health(request, status, completed, finished, bool(metrics.get("send_failed"))):
+                elapsed = (finished if finished is not None else time.perf_counter()) - started
+                event = request_event(request, request_id, status, elapsed, counters_before)
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(request_log.info, event, limiter=self.log_workers)
 
 
 class AuthorizationMiddleware:
@@ -316,7 +331,7 @@ class AdmittedRecognition:
 
 async def transcribe_request(request: Request) -> JSONResponse | PlainTextResponse | dict[str, object]:
     metrics = cast(dict[str, object], request.state.metrics)
-    metrics.update(metrics_version=9, pyav_runs=0)
+    metrics.update(metrics_version=10, pyav_runs=0)
     state = service_state(request)
     try:
         async with upload_form(request, state.memory_slots) as form:

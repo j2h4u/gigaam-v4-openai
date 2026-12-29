@@ -17,6 +17,14 @@ def unmeasured(_metrics: dict[str, object], _name: str) -> AbstractContextManage
     return nullcontext()
 
 
+def test_pcm_to_tensor_normalizes_signed_samples() -> None:
+    from gigaam_service import gigaam_adapter as adapter
+
+    pcm = torch.tensor([-32768, -1, 0, 1, 32767], dtype=torch.int16).numpy().tobytes()
+    waveform = adapter._pcm_to_tensor(pcm, {}, unmeasured, "pcm_to_tensor")
+    assert waveform.tolist() == [-1.0, -1 / 32768, 0.0, 1 / 32768, 32767 / 32768]
+
+
 def test_stitches_speech_across_window_edge(service: object, monkeypatch: pytest.MonkeyPatch) -> None:
     from gigaam_service import gigaam_adapter as adapter
 
@@ -170,11 +178,10 @@ def test_timing_stages_cover_gate_load_and_segmentation(service: object, monkeyp
     monkeypatch.setattr(types, "_load_vad_from_assets", load, raising=False)
     monkeypatch.setattr(types, "speech_timestamps", lambda *_args: [(0.2, 1.8)], raising=False)
     monkeypatch.setattr(types, "_min_prob_cuts", lambda *_args: [], raising=False)
-    tokenizer = SimpleNamespace(model=SimpleNamespace(encode=lambda _text: [1]))
     network = SimpleNamespace(
         _device="cpu",
         heads={"e2e": object()},
-        decodings={"e2e": SimpleNamespace(tokenizer=tokenizer)},
+        decodings={"e2e": object()},
         forward=lambda waveform, lengths: (waveform, lengths),
         _decode_head=lambda *_args: [("ok", None)],
     )
@@ -202,6 +209,7 @@ def test_timing_stages_cover_gate_load_and_segmentation(service: object, monkeyp
     assert metrics["asr_audio_seconds"] == 2
     assert not {"queue_seconds", "encoder_seconds", "model_decode_seconds", "vad_seconds"} & metrics.keys()
     assert "inference_seconds" in metrics
+    assert "output_text_tokens" not in metrics
     stages.clear()
     adapter.transcribe(
         engine,
