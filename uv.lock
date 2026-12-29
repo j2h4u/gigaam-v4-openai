@@ -393,6 +393,7 @@ dependencies = [
 dev = [
     { name = "actionlint-py" },
     { name = "basedpyright" },
+    { name = "coverage" },
     { name = "deptry" },
     { name = "httpx" },
     { name = "hypothesis" },
@@ -433,6 +434,7 @@ requires-dist = [
 dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.24" },
     { name = "basedpyright", specifier = ">=1.39.10" },
+    { name = "coverage", specifier = ">=7.17.3" },
     { name = "deptry", specifier = ">=0.25.1" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "hypothesis", specifier = ">=6.173.0" },
